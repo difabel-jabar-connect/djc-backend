@@ -3,7 +3,16 @@ const { z } = require('zod');
 const { requireAuth, requireRole, requireActiveUser } = require('../middlewares/auth');
 const { ApiError, sendSuccess } = require('../utils/response');
 const { validate } = require('../utils/validate');
+const { encryptNik, hashNik, maskNik } = require('../utils/nik');
 const { shortName } = require('./bookings');
+
+const NIK_PATTERN = /^\d{16}$/;
+const nikSchema = z.object({
+  nik: z
+    .string('NIK wajib diisi.')
+    .trim()
+    .regex(NIK_PATTERN, 'NIK harus terdiri dari 16 digit angka.'),
+});
 
 const COMMUNICATION_PREFS = ['chat', 'call', 'video_call', 'bisindo'];
 const TIME_PATTERN = /^([01]\d|2[0-3]):[0-5]\d$/;
@@ -228,6 +237,29 @@ function createProviderSelfRouter({ providers, reviews, users }) {
       body,
     );
     return sendSuccess(res, profile);
+  });
+
+  // PUT /provider/nik: simpan NIK terenkripsi + hash untuk verifikasi admin (tanpa plaintext di DB).
+  router.put('/nik', async (req, res) => {
+    const body = validate(nikSchema, req.body);
+    const current = await ownProfile(req);
+    let submittedAt;
+    try {
+      submittedAt = await providers.updateNik(current.id, {
+        encrypted: encryptNik(body.nik),
+        hash: hashNik(body.nik),
+      });
+    } catch (error) {
+      if (error.code === 'ER_DUP_ENTRY') {
+        throw new ApiError(409, 'CONFLICT', 'NIK ini sudah terdaftar pada akun penyedia lain.');
+      }
+      throw error;
+    }
+    return sendSuccess(res, {
+      has_nik: true,
+      nik_masked: maskNik(body.nik),
+      nik_submitted_at: submittedAt,
+    });
   });
 
   // GET /provider/reviews: riwayat ulasan milik provider, termasuk yang disembunyikan admin.

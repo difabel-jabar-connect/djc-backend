@@ -81,8 +81,13 @@ async function listProviders({ status, q, page, limit }) {
   }
   return paginate({
     columns: `p.id, p.user_id, p.display_name, p.alumni_reg_no, p.city, p.district,
+              p.address_detail,
               p.address_detail IS NOT NULL AND p.lat IS NOT NULL AS has_location,
-              p.ktp_public_id IS NOT NULL AS has_ktp, p.ktp_uploaded_at,
+              p.photo_url IS NOT NULL AS has_photo,
+              EXISTS (SELECT 1 FROM portfolio_items pf WHERE pf.provider_id = p.id) AS has_portfolio,
+              EXISTS (SELECT 1 FROM services sv WHERE sv.provider_id = p.id AND sv.is_active = TRUE) AS has_service,
+              EXISTS (SELECT 1 FROM provider_availability pa WHERE pa.provider_id = p.id) AS has_schedule,
+              p.nik_hash IS NOT NULL AS has_nik, p.nik_submitted_at,
               p.verification_status, p.verified_at, p.rating_avg, p.rating_count, p.created_at,
               u.full_name, u.email, u.phone, u.status AS user_status`,
     from: `FROM provider_profiles p JOIN users u ON u.id = p.user_id ${whereClause(conditions)}`,
@@ -237,7 +242,7 @@ async function findUser(id) {
 async function findProviderProfile(id) {
   const [rows] = await db.getPool().query(
     `SELECT p.id, p.user_id, p.display_name, p.verification_status, p.address_detail, p.lat,
-            p.ktp_public_id, p.ktp_uploaded_at
+            p.nik_encrypted, p.nik_hash, p.nik_submitted_at
      FROM provider_profiles p WHERE p.id = ? LIMIT 1`,
     [id],
   );
@@ -309,11 +314,11 @@ async function setVerification({ adminId, profileId, status, note }) {
   return rows[0];
 }
 
-/** Mencatat bahwa admin membuka foto KTP mitra (data pribadi, setiap akses diaudit). */
-async function logKtpView({ adminId, profileId }) {
+/** Mencatat bahwa admin membuka NIK mitra (data pribadi, setiap akses diaudit). */
+async function logNikView({ adminId, profileId }) {
   await logAdminAction(db.getPool(), {
     adminId,
-    action: 'view_provider_ktp',
+    action: 'view_provider_nik',
     targetType: 'provider_profile',
     targetId: profileId,
   });
@@ -397,7 +402,7 @@ async function setUserStatus({ adminId, user, status, reason }) {
 }
 
 module.exports = {
-  logKtpView,
+  logNikView,
   dashboard,
   listProviders,
   listReviews,

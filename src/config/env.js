@@ -35,6 +35,11 @@ const env = {
     bcryptSaltRounds: toInt(process.env.BCRYPT_SALT_ROUNDS, 10),
     resetTokenExpiresIn: process.env.RESET_TOKEN_EXPIRES_IN || '30m',
   },
+  security: {
+    // Secret terpisah untuk enkripsi (AES-256-GCM) dan hash (HMAC-SHA256) NIK penyedia.
+    // Jika kosong di development/test, modul nik.js memakai JWT_SECRET atau secret sementara.
+    nikSecret: process.env.NIK_SECRET || '',
+  },
 };
 
 // SMTP untuk email keluar (mis. Gmail + App Password). Kosong = tautan ditulis ke terminal.

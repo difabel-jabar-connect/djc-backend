@@ -118,6 +118,8 @@ function fakeBookings() {
         service_title: 'Layanan uji',
         provider_user_id: owners.get(booking.providerId),
         provider_display_name: 'Deni',
+        provider_photo_url: 'https://res.cloudinary.com/djc/image/upload/deni.webp',
+        provider_photo_alt: 'Foto Deni',
         provider_city: 'Kota Bekasi',
         provider_district: null,
         customer_full_name: names.get(booking.customerId),
@@ -262,6 +264,8 @@ test('B1 customer membuat booking requested dengan snapshot harga dan riwayat', 
   assert.equal(booking.estimated_total, 120000);
   assert.equal(booking.location.address, 'Jl. Melati No. 10', 'customer melihat alamatnya sendiri');
   assert.equal(booking.provider.phone, null);
+  assert.equal(booking.provider.photo_url, 'https://res.cloudinary.com/djc/image/upload/deni.webp');
+  assert.equal(booking.provider.photo_alt, 'Foto Deni');
   assert.deepEqual(
     booking.history.map((h) => [h.from_status, h.to_status]),
     [[null, 'requested']],

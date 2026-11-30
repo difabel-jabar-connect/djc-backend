@@ -15,6 +15,7 @@ const COLUMNS = `b.id, b.code, b.status, b.customer_id, b.provider_id, b.service
   sv.title AS service_title,
   c.id AS category_id, c.name AS category_name, c.slug AS category_slug,
   p.user_id AS provider_user_id, p.display_name AS provider_display_name,
+  p.photo_url AS provider_photo_url, p.photo_alt AS provider_photo_alt,
   p.rating_avg AS provider_rating_avg, p.rating_count AS provider_rating_count,
   p.city AS provider_city, p.district AS provider_district,
   p.address_detail AS provider_address_detail, pu.phone AS provider_phone,
