@@ -5,6 +5,7 @@ const env = require('../config/env');
 const { requireAuth, requireRole, requireActiveUser } = require('../middlewares/auth');
 const { ApiError, sendSuccess } = require('../utils/response');
 const { validate } = require('../utils/validate');
+const { decryptNik } = require('../utils/nik');
 
 const BOOKING_STATUSES = [
   'requested',
@@ -143,6 +144,7 @@ const listBookingsSchema = z
 const ADMIN_ACTIONS = [
   'verify_provider',
   'reject_provider',
+  'view_provider_nik',
   'hide_review',
   'unhide_review',
   'suspend_user',
@@ -183,7 +185,7 @@ function countBy(rows, key, keys) {
 const notFound = (what) => new ApiError(404, 'NOT_FOUND', `${what} tidak ditemukan.`);
 
 /** BE-09: dasbor admin, verifikasi mitra, moderasi ulasan, penangguhan akun. */
-function createAdminRouter({ admin, users, cloudinary }) {
+function createAdminRouter({ admin, users }) {
   const router = express.Router();
   router.use(requireAuth, requireRole('admin'), requireActiveUser({ users }));
 
@@ -231,9 +233,14 @@ function createAdminRouter({ admin, users, cloudinary }) {
       alumni_reg_no: row.alumni_reg_no,
       city: row.city,
       district: row.district,
+      address_detail: row.address_detail ?? null,
       has_location: Boolean(row.has_location),
-      has_ktp: Boolean(row.has_ktp),
-      ktp_uploaded_at: row.ktp_uploaded_at ?? null,
+      has_photo: Boolean(row.has_photo),
+      has_portfolio: Boolean(row.has_portfolio),
+      has_service: Boolean(row.has_service),
+      has_schedule: Boolean(row.has_schedule),
+      has_nik: Boolean(row.has_nik),
+      nik_submitted_at: row.nik_submitted_at ?? null,
       verification_status: row.verification_status,
       verified_at: row.verified_at,
       rating_avg: Number(row.rating_avg),
@@ -400,11 +407,11 @@ function createAdminRouter({ admin, users, cloudinary }) {
   router.put('/providers/:id/verify', async (req, res) => {
     const body = validate(verifySchema, req.body);
     const profile = await load(admin.findProviderProfile, req.params.id, 'Penyedia jasa');
-    if (body.status === 'verified' && !profile.ktp_public_id) {
+    if (body.status === 'verified' && (!profile.nik_hash || !profile.nik_encrypted)) {
       throw new ApiError(
         400,
         'VALIDATION_ERROR',
-        'Penyedia jasa belum bisa diverifikasi: foto KTP belum diunggah.',
+        'Penyedia jasa belum bisa diverifikasi: NIK belum diisi.',
       );
     }
     if (body.status === 'verified' && (!profile.address_detail || profile.lat === null)) {
@@ -435,32 +442,22 @@ function createAdminRouter({ admin, users, cloudinary }) {
     }
   });
 
-  // GET /admin/providers/:id/ktp: isi foto KTP mitra untuk verifikasi, dialirkan lewat
-  // backend (URL Cloudinary berlaku permanen, jadi tidak pernah dikirim ke klien).
-  // Setiap penayangan dicatat `view_provider_ktp` di jejak audit.
-  router.get('/providers/:id/ktp', async (req, res) => {
+  // GET /admin/providers/:id/nik: NIK asli mitra untuk verifikasi, didekripsi di backend.
+  // Setiap penayangan yang berhasil dicatat `view_provider_nik` di jejak audit.
+  router.get('/providers/:id/nik', async (req, res) => {
     const profile = await load(admin.findProviderProfile, req.params.id, 'Penyedia jasa');
-    if (!profile.ktp_public_id) {
-      throw new ApiError(404, 'NOT_FOUND', 'Penyedia jasa ini belum mengunggah foto KTP.');
+    if (!profile.nik_encrypted) {
+      throw new ApiError(404, 'NOT_FOUND', 'Penyedia jasa ini belum mengisi NIK.');
     }
-    if (!cloudinary.configured)
-      throw new ApiError(503, 'SERVICE_UNAVAILABLE', 'Penyimpanan gambar belum diaktifkan.');
-    let image;
+    let nik;
     try {
-      image = await cloudinary.fetchAuthenticated(profile.ktp_public_id);
+      nik = decryptNik(profile.nik_encrypted);
     } catch (error) {
-      if (!env.isTest) console.error(`[cloudinary] ${error.message}`);
-      throw new ApiError(503, 'SERVICE_UNAVAILABLE', 'Foto KTP gagal dimuat. Silakan coba lagi.');
+      if (!env.isTest) console.error(`[nik] ${error.message}`);
+      throw new ApiError(503, 'SERVICE_UNAVAILABLE', 'NIK gagal dimuat. Silakan coba lagi.');
     }
-    await admin.logKtpView({ adminId: req.auth.userId, profileId: profile.id });
-    const contentType = image.contentType?.startsWith('image/') ? image.contentType : 'image/webp';
-    res.set({
-      'Content-Type': contentType,
-      'Cache-Control': 'no-store, private',
-      'Content-Disposition': 'inline; filename="ktp.webp"',
-      'X-Content-Type-Options': 'nosniff',
-    });
-    return res.status(200).send(image.body);
+    await admin.logNikView({ adminId: req.auth.userId, profileId: profile.id });
+    return sendSuccess(res, { nik, submitted_at: profile.nik_submitted_at ?? null });
   });
 
   // PUT /admin/reviews/:id/moderate

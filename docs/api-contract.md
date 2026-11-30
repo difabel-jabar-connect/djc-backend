@@ -153,7 +153,7 @@ Aturan akun suspended mengikuti data model: tetap bisa login dan membaca data mi
 | P11  | GET    | `/provider/payment-accounts`    | Provider             | Pembayaran       | Sudah ada           |
 | P11  | POST   | `/provider/payment-accounts`    | Provider             | Pembayaran       | Sudah ada           |
 | P11  | DELETE | /provider/payment-accounts/:id  | Provider             | Pembayaran       | Sudah ada           |
-| P12  | PUT    | `/provider/ktp`                 | Provider             | Verifikasi mitra | Sudah ada           |
+| P12  | PUT    | `/provider/nik`                 | Provider             | Verifikasi mitra | Sudah ada           |
 | P4   | GET    | `/providers/:id/reviews`        | Publik               | Provider, Review | Sudah ada           |
 | P10  | GET    | `/provider/reviews`             | Provider             | Dasbor provider  | Sudah ada           |
 | L1   | GET    | `/services`                     | Publik               | Search           | Sudah ada           |
@@ -167,7 +167,7 @@ Aturan akun suspended mengikuti data model: tetap bisa login dan membaca data mi
 | S4   | POST   | `/bookings/:id/complete`        | Provider             | Status booking   | Sudah ada           |
 | S5   | POST   | `/bookings/:id/cancel`          | Customer, Provider   | Status booking   | Sudah ada           |
 | PY1  | POST   | `/bookings/:id/confirm-payment` | Provider             | Pembayaran       | Sudah ada           |
-| AD12 | GET    | `/admin/providers/:id/ktp`      | Admin                | Verifikasi mitra | Sudah ada           |
+| AD12 | GET    | `/admin/providers/:id/nik`      | Admin                | Verifikasi mitra | Sudah ada           |
 | R1   | POST   | `/bookings/:id/review`          | Customer             | Review           | Sudah ada           |
 
 Semua path di bawah ditulis relatif terhadap `/api/v1`.
@@ -932,13 +932,13 @@ Tujuan pembayaran milik provider untuk metode `transfer`/`qris` (bagian 7a). Pal
 
 Sukses `201`: objek `{ id, type, provider_name, account_number, account_holder, qris_image_url, created_at, updated_at }`. `GET` mengembalikan daftar; `DELETE /provider/payment-accounts/:id` menghapus milik sendiri (gambar QRIS ikut dihapus dari Cloudinary). Error: `400 VALIDATION_ERROR`, `404 NOT_FOUND`, `409 CONFLICT` (sudah 5), `503 SERVICE_UNAVAILABLE` (upload QRIS gagal).
 
-### P12 `PUT /provider/ktp`
+### P12 `PUT /provider/nik`
 
-Provider mengunggah foto KTP untuk verifikasi. Body `{ "image": "data:image/jpeg;base64,…" }` (aturan gambar sama dengan P7). Gambar disimpan di Cloudinary sebagai `authenticated` (tidak bisa dibuka tanpa URL bertanda tangan); KTP lama dihapus.
+Provider mengisi atau memperbarui NIK untuk verifikasi admin. Body `{ "nik": "3275011205950001" }` (16 digit angka). NIK tidak disimpan sebagai teks biasa di database: backend menyimpannya sebagai `nik_encrypted` (AES-256-GCM) dan `nik_hash` (HMAC-SHA256 unik untuk mencegah duplikasi lintas akun).
 
-Sukses `200`: `{ "has_ktp": true, "ktp_uploaded_at": "…" }` (tanpa URL). `GET /provider/profile` juga berisi `ktp_uploaded_at`.
+Sukses `200`: `{ "has_nik": true, "nik_masked": "3275••••••••0001", "nik_submitted_at": "…" }`. `GET /provider/profile` berisi `has_nik`, `nik_masked` (bila sudah diisi, contoh `"3275••••••••0001"`), dan `nik_submitted_at` (tanpa nilai NIK mentah/hash/ciphertext). Error: `400 VALIDATION_ERROR` (bukan 16 digit angka), `409 CONFLICT` (NIK sudah dipakai akun penyedia lain atau akun sudah berstatus `verified`).
 
-Admin: `GET /admin/providers` berisi `has_ktp` dan `ktp_uploaded_at`; `GET /admin/providers/:id/ktp` (AD12) mengembalikan isi gambar (bukan URL, bukan JSON) dengan `Content-Type: image/*` dan `Cache-Control: no-store, private`; URL Cloudinary tidak pernah dikirim ke klien. Frontend memuatnya dengan `fetch` + `credentials: 'include'` (atau header `Authorization`), lalu menampilkan lewat `URL.createObjectURL(await res.blob())`. Setiap penayangan yang berhasil dicatat `view_provider_ktp` di jejak audit. Error: `404 NOT_FOUND` (belum unggah KTP), `503 SERVICE_UNAVAILABLE` (Cloudinary belum aktif atau gagal memuat). `PUT /admin/providers/:id/verify` dengan `verified` ditolak `400` jika KTP belum diunggah.
+Admin: `GET /admin/providers` berisi `has_nik` dan `nik_submitted_at`; `GET /admin/providers/:id/nik` (AD12) mendekripsi dan mengembalikan `{ "nik": "3275011205950001", "submitted_at": "…" }` dengan `Cache-Control: no-store, private`. Setiap penayangan yang berhasil dicatat `view_provider_nik` di jejak audit. Error: `404 NOT_FOUND` (belum mengisi NIK), `503 SERVICE_UNAVAILABLE` (gagal dekripsi). `PUT /admin/providers/:id/verify` dengan `verified` ditolak `400` jika NIK belum diisi.
 
 ### P4 `GET /providers/:id/reviews`
 
@@ -1078,6 +1078,8 @@ Contoh sukses `200`, dilihat customer saat status `accepted`, mode `at_customer`
     "provider": {
       "id": "p3…",
       "display_name": "Asep Kurniawan",
+      "photo_url": "https://res.cloudinary.com/…/p3.webp",
+      "photo_alt": "Foto profil Asep Kurniawan",
       "rating_avg": 4.5,
       "rating_count": 2,
       "city": "Kota Bogor",
@@ -1296,7 +1298,7 @@ Semua endpoint di bagian ini khusus admin (`requireAuth` + `requireRole('admin')
 
 **AD7–AD9 (daftar untuk tabel admin, FE-05).** Semua memakai `page` (default 1) dan `limit` (default 12, maks 50); `meta` sama dengan B2 dan L1: `{ "page", "limit", "total_items", "total_pages" }`. Hasil kosong tetap `200` dengan `data: []`. Query tidak valid → `400 VALIDATION_ERROR`.
 
-- **AD7** `GET /admin/providers?status=pending&q=…`: `status` (`pending`/`verified`/`rejected`, opsional), `q` (nama tampilan, email, atau nomor alumni). Urutan: paling lama mendaftar dulu (antrean verifikasi). Item: `{ "id", "display_name", "alumni_reg_no", "city", "district", "has_location", "verification_status", "verified_at", "rating_avg", "rating_count", "created_at", "user": { "id", "name", "email", "phone", "status" } }`. Nomor alumni dan kontak dikirim karena admin perlu meninjaunya (FR-ADM-02); `has_location` menandai mitra yang sudah bisa diverifikasi (AD3). Alamat lengkap dan koordinat tidak dikirim.
+- **AD7** `GET /admin/providers?status=pending&q=…`: `status` (`pending`/`verified`/`rejected`, opsional), `q` (nama tampilan, email, atau nomor alumni). Urutan: paling lama mendaftar dulu (antrean verifikasi). Item: `{ "id", "display_name", "alumni_reg_no", "city", "district", "address_detail", "has_location", "has_photo", "has_portfolio", "has_service", "has_schedule", "has_nik", "nik_submitted_at", "verification_status", "verified_at", "rating_avg", "rating_count", "created_at", "user": { "id", "name", "email", "phone", "status" } }`. Nomor alumni, alamat, status kelengkapan profil/NIK, dan kontak dikirim karena admin perlu meninjaunya saat verifikasi (FR-ADM-02); `has_location` menandai mitra yang sudah bisa diverifikasi (AD3). Koordinat mentah (`lat`, `lng`) dan nilai NIK tidak dikirim di daftar ini.
 - **AD8** `GET /admin/reviews?hidden=true&provider_id=…`: `hidden` (`true`/`false`, opsional; tanpa filter ulasan tersembunyi ikut tampil), `provider_id` (UUID). Urutan: terbaru dulu. Item: `{ "id", "booking_id", "booking_code", "rating", "comment", "is_hidden", "hidden_reason", "created_at", "provider": { "id", "display_name" }, "customer": { "id", "name" } }`.
 - **AD9** `GET /admin/users?role=provider&status=active&q=…`: `role`, `status` (`active`/`suspended`), `q` (nama atau email). Urutan: terbaru dulu. Item: `{ "id", "role", "name", "email", "phone", "status", "created_at" }`.
 - **AD10** `GET /admin/bookings?status=requested,accepted&q=…&date_from=2026-11-01&date_to=2026-11-30`: `status` (satu atau beberapa status booking, dipisah koma), `q` (kode pesanan, nama customer, nama provider, atau judul layanan), `date_from`/`date_to` (`YYYY-MM-DD`, rentang `scheduled_date`, inklusif; `date_from` tidak boleh setelah `date_to`). Urutan: jadwal terbaru dulu. Item: `{ "id", "code", "status", "scheduled_date", "start_time", "service_mode", "location_area", "pricing_type_snapshot", "estimated_total", "final_total", "cancelled_by", "status_reason", "created_at", "updated_at", "service": { "id", "title" }, "category": { "id", "name" }, "provider": { "id", "display_name", "city" }, "customer": { "id", "name" } }`. Alamat lengkap, koordinat, dan nomor telepon tidak dikirim; admin membuka detail lewat B3.

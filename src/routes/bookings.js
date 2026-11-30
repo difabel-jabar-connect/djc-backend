@@ -108,6 +108,8 @@ function toBooking(row, viewer, { paymentAccounts } = {}) {
     provider: {
       id: row.provider_id,
       display_name: row.provider_display_name,
+      photo_url: row.provider_photo_url ?? null,
+      photo_alt: row.provider_photo_alt ?? null,
       rating_avg: toNumber(row.provider_rating_avg) ?? 0,
       rating_count: toNumber(row.provider_rating_count) ?? 0,
       city: row.provider_city,

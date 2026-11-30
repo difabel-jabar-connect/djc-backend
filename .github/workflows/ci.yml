@@ -44,3 +44,11 @@ jobs:
           DB_PASSWORD: djcpass
           DB_NAME: difabel_jabar_connect
           JWT_SECRET: ci-test-secret-only-not-for-production-use-0123456789abcdef
+          NIK_SECRET: ci-nik-secret-only-not-for-production-use-0123456789abcdef
+
+  build:
+    needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: docker build --target prod -t djc-backend:ci .

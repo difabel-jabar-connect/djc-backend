@@ -1,6 +1,7 @@
 const { randomUUID } = require('node:crypto');
 const db = require('../config/db');
 const { fuzzCoordinate } = require('../utils/location');
+const { decryptNik, maskNik } = require('../utils/nik');
 
 // mysql2 mengembalikan DECIMAL sebagai string dan TIME sebagai "HH:MM:SS".
 const toNumber = (value) => (value === null || value === undefined ? null : Number(value));
@@ -98,15 +99,28 @@ async function findOwnByUserId(userId) {
     `SELECT p.id, p.display_name, p.photo_url, p.photo_alt, p.bio, p.communication_prefs,
             p.disability_type, p.alumni_reg_no, p.address_detail, p.city, p.district,
             p.lat, p.lng, p.public_lat, p.public_lng, p.service_radius_km,
-            p.verification_status, p.rating_avg, p.rating_count, p.ktp_uploaded_at, u.phone
+            p.verification_status, p.rating_avg, p.rating_count,
+            p.nik_encrypted, p.nik_hash IS NOT NULL AS has_nik, p.nik_submitted_at, u.phone
      FROM provider_profiles p JOIN users u ON u.id = p.user_id
      WHERE p.user_id = ? LIMIT 1`,
     [userId],
   );
   const row = rows[0];
   if (!row) return null;
+  let nikMasked = null;
+  if (row.nik_encrypted) {
+    try {
+      nikMasked = maskNik(decryptNik(row.nik_encrypted));
+    } catch {
+      nikMasked = null;
+    }
+  }
+  const safeRow = { ...row };
+  delete safeRow.nik_encrypted;
   return {
-    ...row,
+    ...safeRow,
+    has_nik: Boolean(row.has_nik),
+    nik_masked: nikMasked,
     communication_prefs: parsePrefs(row.communication_prefs),
     lat: toNumber(row.lat),
     lng: toNumber(row.lng),
@@ -208,26 +222,19 @@ async function updatePhoto(profileId, { url, alt }) {
     ]);
 }
 
-/** public_id foto KTP (Cloudinary `authenticated`) milik profil ini, atau null. */
-async function findKtpPublicId(profileId) {
-  const [rows] = await db
-    .getPool()
-    .query('SELECT ktp_public_id FROM provider_profiles WHERE id = ? LIMIT 1', [profileId]);
-  return rows[0]?.ktp_public_id ?? null;
-}
-
-/** Menyimpan foto KTP baru. Mengembalikan waktu unggahnya. */
-async function updateKtp(profileId, publicId) {
+/** Menyimpan NIK terenkripsi + HMAC hash. Mengembalikan waktu pengisiannya. */
+async function updateNik(profileId, { encrypted, hash }) {
   const pool = db.getPool();
   await pool.query(
-    `UPDATE provider_profiles SET ktp_public_id = ?, ktp_uploaded_at = CURRENT_TIMESTAMP(6)
+    `UPDATE provider_profiles
+     SET nik_encrypted = ?, nik_hash = ?, nik_submitted_at = CURRENT_TIMESTAMP(6)
      WHERE id = ?`,
-    [publicId, profileId],
+    [encrypted, hash, profileId],
   );
-  const [rows] = await pool.query('SELECT ktp_uploaded_at FROM provider_profiles WHERE id = ?', [
+  const [rows] = await pool.query('SELECT nik_submitted_at FROM provider_profiles WHERE id = ?', [
     profileId,
   ]);
-  return rows[0]?.ktp_uploaded_at ?? null;
+  return rows[0]?.nik_submitted_at ?? null;
 }
 
 const PORTFOLIO_COLUMNS = 'id, title, description, item_type, image_url, image_alt, sort_order';
@@ -279,8 +286,7 @@ module.exports = {
   listAvailability,
   replaceAvailability,
   updatePhoto,
-  findKtpPublicId,
-  updateKtp,
+  updateNik,
   listPortfolio,
   createPortfolioItem,
   deletePortfolioItem,

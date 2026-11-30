@@ -17,6 +17,7 @@ test(
     const db = require('../src/config/db');
     const createApp = require('../src/app');
     const { signToken } = require('../src/utils/token');
+    const { encryptNik, hashNik } = require('../src/utils/nik');
 
     const suffix = randomUUID().slice(0, 8);
     const ids = {
@@ -205,14 +206,22 @@ test(
       (await call('put', `/providers/${newProfile}/verify`, { status: 'verified' })).status,
       400,
     );
-    // Verifikasi ditolak selama foto KTP belum diunggah.
+    // Verifikasi ditolak selama NIK belum diisi.
     assert.equal(
       (await call('put', `/providers/${ids.provider}/verify`, { status: 'verified' })).status,
       400,
     );
+    const nik = '3275011205950001';
     await knex('provider_profiles')
       .where({ id: ids.provider })
-      .update({ ktp_public_id: 'djc/ktp/test/ktp', ktp_uploaded_at: knex.fn.now(6) });
+      .update({
+        nik_encrypted: encryptNik(nik),
+        nik_hash: hashNik(nik),
+        nik_submitted_at: knex.fn.now(6),
+      });
+    const nikRes = await call('get', `/providers/${ids.provider}/nik`);
+    assert.equal(nikRes.status, 200);
+    assert.equal(nikRes.body.data.nik, nik);
     const verified = await call('put', `/providers/${ids.provider}/verify`, { status: 'verified' });
     assert.equal(verified.status, 200);
     const verifiedRow = await knex('provider_profiles').where({ id: ids.provider }).first();
@@ -259,6 +268,7 @@ test(
       .pluck('action');
     assert.deepEqual(actions, [
       'create_provider',
+      'view_provider_nik',
       'verify_provider',
       'hide_review',
       'unhide_review',

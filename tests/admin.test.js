@@ -9,7 +9,7 @@ const bcrypt = require('bcryptjs');
 const request = require('supertest');
 const createApp = require('../src/app');
 const { signToken } = require('../src/utils/token');
-const { createCloudinary } = require('../src/services/cloudinary');
+const { encryptNik, hashNik } = require('../src/utils/nik');
 
 const admin = {
   id: randomUUID(),
@@ -55,31 +55,35 @@ function fakeAdmin() {
   const profiles = new Map();
   const reviews = new Map();
   const actions = [];
+  const sampleNik = '3275011205950001';
   const complete = {
     id: randomUUID(),
     verification_status: 'pending',
     address_detail: 'Jl. A',
     lat: -6.2,
-    ktp_public_id: 'djc/ktp/complete/ktp1',
-    ktp_uploaded_at: new Date('2026-11-27T01:00:00Z'),
+    nik_encrypted: encryptNik(sampleNik),
+    nik_hash: hashNik(sampleNik),
+    nik_submitted_at: new Date('2026-11-27T01:00:00Z'),
   };
   const noLocation = {
     id: randomUUID(),
     verification_status: 'pending',
     address_detail: null,
     lat: null,
-    ktp_public_id: 'djc/ktp/nolocation/ktp2',
-    ktp_uploaded_at: new Date('2026-11-27T01:00:00Z'),
+    nik_encrypted: encryptNik('3275011205950002'),
+    nik_hash: hashNik('3275011205950002'),
+    nik_submitted_at: new Date('2026-11-27T01:00:00Z'),
   };
-  const noKtp = {
+  const noNik = {
     id: randomUUID(),
     verification_status: 'pending',
     address_detail: 'Jl. B',
     lat: -6.3,
-    ktp_public_id: null,
-    ktp_uploaded_at: null,
+    nik_encrypted: null,
+    nik_hash: null,
+    nik_submitted_at: null,
   };
-  profiles.set(complete.id, complete).set(noLocation.id, noLocation).set(noKtp.id, noKtp);
+  profiles.set(complete.id, complete).set(noLocation.id, noLocation).set(noNik.id, noNik);
   const review = { id: randomUUID(), provider_id: complete.id, rating: 1, is_hidden: false };
   reviews.set(review.id, review);
   return {
@@ -92,7 +96,8 @@ function fakeAdmin() {
       actions,
       complete,
       noLocation,
-      noKtp,
+      noNik,
+      sampleNik,
       review,
       created: [],
       async dashboard() {
@@ -127,9 +132,14 @@ function fakeAdmin() {
               alumni_reg_no: 'ALM-001',
               city: 'Kota Bekasi',
               district: null,
+              address_detail: 'Jl. A',
               has_location: 1,
-              has_ktp: 1,
-              ktp_uploaded_at: '2026-11-27T01:00:00.000Z',
+              has_photo: 1,
+              has_portfolio: 1,
+              has_service: 1,
+              has_schedule: 1,
+              has_nik: 1,
+              nik_submitted_at: '2026-11-27T01:00:00.000Z',
               verification_status: 'pending',
               verified_at: null,
               rating_avg: '0.0',
@@ -229,8 +239,8 @@ function fakeAdmin() {
       async findProviderProfile(id) {
         return profiles.get(id) ?? null;
       },
-      async logKtpView({ adminId, profileId }) {
-        actions.push({ action: 'view_provider_ktp', adminId, profileId });
+      async logNikView({ adminId, profileId }) {
+        actions.push({ action: 'view_provider_nik', adminId, profileId });
       },
       async createProvider(input) {
         if ([...userRows.values()].some((u) => u.email === input.email)) {
@@ -273,17 +283,9 @@ function fakeAdmin() {
   };
 }
 
-function setup({ fetchImpl } = {}) {
+function setup() {
   const { users, repo } = fakeAdmin();
-  const cloudinary = createCloudinary({
-    config: { cloudName: 'demo', apiKey: 'key', apiSecret: 'secret' },
-    fetchImpl:
-      fetchImpl ??
-      (async () => {
-        throw new Error('Cloudinary tidak dipanggil di tes admin');
-      }),
-  });
-  return { app: createApp({ users, admin: repo, cloudinary }), repo };
+  return { app: createApp({ users, admin: repo }), repo };
 }
 
 test('endpoint admin: 401 tanpa token, 403 untuk customer/provider, 403 admin suspended saat menulis', async () => {
@@ -405,69 +407,47 @@ test('verifikasi mitra: verified butuh alamat+koordinat, rejected wajib catatan,
   assert.equal((await verify(repo.complete.id, { status: 'pending' })).status, 400);
 });
 
-test('verifikasi mitra ditolak tanpa foto KTP; admin membuka KTP lewat backend, bukan URL', async () => {
-  const imageBytes = Buffer.from([0x52, 0x49, 0x46, 0x46, 1, 2, 3, 4, 0x57, 0x45, 0x42, 0x50]);
-  const fetched = [];
-  const { app, repo } = setup({
-    fetchImpl: async (url) => {
-      fetched.push(url);
-      return new Response(imageBytes, { headers: { 'content-type': 'image/webp' } });
-    },
-  });
-  const noKtp = await request(app)
-    .put(`/api/v1/admin/providers/${repo.noKtp.id}/verify`)
+test('verifikasi mitra ditolak tanpa NIK; admin membaca NIK terdekripsi lewat backend', async () => {
+  const { app, repo } = setup();
+  const noNik = await request(app)
+    .put(`/api/v1/admin/providers/${repo.noNik.id}/verify`)
     .set('Authorization', bearer(admin))
     .send({ status: 'verified' });
-  assert.equal(noKtp.status, 400);
-  assert.match(noKtp.body.error.message, /foto KTP/);
+  assert.equal(noNik.status, 400);
+  assert.match(noNik.body.error.message, /NIK belum diisi/);
 
-  const ktp = await request(app)
-    .get(`/api/v1/admin/providers/${repo.complete.id}/ktp`)
-    .set('Authorization', bearer(admin))
-    .buffer(true)
-    .parse((res, done) => {
-      const chunks = [];
-      res.on('data', (chunk) => chunks.push(chunk));
-      res.on('end', () => done(null, Buffer.concat(chunks)));
-    });
-  assert.equal(ktp.status, 200);
-  assert.match(ktp.headers['content-type'], /^image\//);
-  assert.match(ktp.headers['cache-control'], /no-store/);
-  assert.equal(ktp.headers['x-content-type-options'], 'nosniff');
-  assert.deepEqual(ktp.body, imageBytes);
-  assert.match(
-    fetched[0],
-    /^https:\/\/res\.cloudinary\.com\/demo\/image\/authenticated\/s--[\w-]{8}--\/djc\/ktp\/complete\/ktp1\.webp$/,
-  );
-  assert.ok(!JSON.stringify(ktp.headers).includes('res.cloudinary.com'));
-  assert.ok(!ktp.body.toString('latin1').includes('res.cloudinary.com'));
+  const res = await request(app)
+    .get(`/api/v1/admin/providers/${repo.complete.id}/nik`)
+    .set('Authorization', bearer(admin));
+  assert.equal(res.status, 200);
+  assert.match(res.headers['cache-control'], /no-store/);
+  assert.equal(res.body.data.nik, repo.sampleNik);
+  assert.equal(res.body.data.submitted_at, '2026-11-27T01:00:00.000Z');
   assert.deepEqual(repo.actions.at(-1), {
-    action: 'view_provider_ktp',
+    action: 'view_provider_nik',
     adminId: admin.id,
     profileId: repo.complete.id,
   });
 
   const missing = await request(app)
-    .get(`/api/v1/admin/providers/${repo.noKtp.id}/ktp`)
+    .get(`/api/v1/admin/providers/${repo.noNik.id}/nik`)
     .set('Authorization', bearer(admin));
   assert.equal(missing.status, 404);
   const asProvider = await request(app)
-    .get(`/api/v1/admin/providers/${repo.complete.id}/ktp`)
+    .get(`/api/v1/admin/providers/${repo.complete.id}/nik`)
     .set('Authorization', bearer(provider));
   assert.equal(asProvider.status, 403);
 });
 
-test('GET /admin/providers/:id/ktp: 503 jika Cloudinary gagal, tanpa catatan audit', async () => {
-  const { app, repo } = setup({
-    fetchImpl: async () => new Response('denied', { status: 401 }),
-  });
+test('GET /admin/providers/:id/nik: 503 jika dekripsi gagal, tanpa catatan audit', async () => {
+  const { app, repo } = setup();
+  repo.complete.nik_encrypted = 'v1:rusak:tag:cipher';
   const before = repo.actions.length;
   const res = await request(app)
-    .get(`/api/v1/admin/providers/${repo.complete.id}/ktp`)
+    .get(`/api/v1/admin/providers/${repo.complete.id}/nik`)
     .set('Authorization', bearer(admin));
   assert.equal(res.status, 503);
   assert.equal(res.body.error.code, 'SERVICE_UNAVAILABLE');
-  assert.ok(!JSON.stringify(res.body).includes('res.cloudinary.com'));
   assert.equal(repo.actions.length, before);
 });
 
@@ -546,9 +526,14 @@ test('GET /admin/providers: daftar mitra dengan nomor alumni, filter status, dan
     alumni_reg_no: 'ALM-001',
     city: 'Kota Bekasi',
     district: null,
+    address_detail: 'Jl. A',
     has_location: true,
-    has_ktp: true,
-    ktp_uploaded_at: '2026-11-27T01:00:00.000Z',
+    has_photo: true,
+    has_portfolio: true,
+    has_service: true,
+    has_schedule: true,
+    has_nik: true,
+    nik_submitted_at: '2026-11-27T01:00:00.000Z',
     verification_status: 'pending',
     verified_at: null,
     rating_avg: 0,
@@ -706,6 +691,22 @@ test('GET /admin/audit: jejak aksi admin terbaru dulu, filter aksi dan target', 
     .set('Authorization', bearer(admin));
   assert.equal(bad.status, 400);
   assert.deepEqual(bad.body.error.details.map((d) => d.field).sort(), ['action', 'admin_id']);
+
+  const nikAudit = await request(app)
+    .get('/api/v1/admin/audit?action=view_provider_nik')
+    .set('Authorization', bearer(admin));
+  assert.equal(nikAudit.status, 200);
+  assert.deepEqual(repo.listCalls[1], [
+    'audit',
+    {
+      action: 'view_provider_nik',
+      targetType: undefined,
+      targetId: undefined,
+      adminId: undefined,
+      page: 1,
+      limit: 12,
+    },
+  ]);
 
   const forbidden = await request(app)
     .get('/api/v1/admin/audit')
