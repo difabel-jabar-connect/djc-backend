@@ -1,6 +1,7 @@
 const { randomUUID } = require('node:crypto');
 const db = require('../config/db');
 const { fuzzCoordinate } = require('../utils/location');
+const { decryptNik, maskNik } = require('../utils/nik');
 
 // mysql2 mengembalikan DECIMAL sebagai string dan TIME sebagai "HH:MM:SS".
 const toNumber = (value) => (value === null || value === undefined ? null : Number(value));
@@ -99,16 +100,27 @@ async function findOwnByUserId(userId) {
             p.disability_type, p.alumni_reg_no, p.address_detail, p.city, p.district,
             p.lat, p.lng, p.public_lat, p.public_lng, p.service_radius_km,
             p.verification_status, p.rating_avg, p.rating_count,
-            p.nik_hash IS NOT NULL AS has_nik, p.nik_submitted_at, u.phone
+            p.nik_encrypted, p.nik_hash IS NOT NULL AS has_nik, p.nik_submitted_at, u.phone
      FROM provider_profiles p JOIN users u ON u.id = p.user_id
      WHERE p.user_id = ? LIMIT 1`,
     [userId],
   );
   const row = rows[0];
   if (!row) return null;
+  let nikMasked = null;
+  if (row.nik_encrypted) {
+    try {
+      nikMasked = maskNik(decryptNik(row.nik_encrypted));
+    } catch {
+      nikMasked = null;
+    }
+  }
+  const safeRow = { ...row };
+  delete safeRow.nik_encrypted;
   return {
-    ...row,
+    ...safeRow,
     has_nik: Boolean(row.has_nik),
+    nik_masked: nikMasked,
     communication_prefs: parsePrefs(row.communication_prefs),
     lat: toNumber(row.lat),
     lng: toNumber(row.lng),

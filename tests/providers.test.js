@@ -74,6 +74,7 @@ function fakeProviders({ userId, verification = 'pending', userStatus = 'active'
     async findOwnByUserId(id) {
       if (id !== profile.user_id) return null;
       const safe = { ...profile };
+      safe.nik_masked = safe.nik_encrypted ? maskNik(decryptNik(safe.nik_encrypted)) : null;
       delete safe.nik_encrypted;
       delete safe.nik_hash;
       return safe;
@@ -421,10 +422,26 @@ test('util nik: AES-256-GCM acak IV, HMAC-SHA256 deterministik, tolak payload ru
   parts[3] = `${parts[3][0] === 'A' ? 'B' : 'A'}${parts[3].slice(1)}`;
   assert.throws(() => decryptNik(parts.join(':')));
   assert.throws(() => decryptNik('bukan-format'));
+
+  const env = require('../src/config/env');
+  const prevProd = env.isProduction;
+  const prevNikSecret = env.security.nikSecret;
+  const prevJwtSecret = env.auth.jwtSecret;
+  try {
+    env.isProduction = true;
+    env.security.nikSecret = '';
+    env.auth.jwtSecret = 'jwt-secret-should-not-be-used-for-nik';
+    assert.throws(() => encryptNik(nik), /NIK_SECRET wajib diisi di production/);
+    assert.throws(() => hashNik(nik), /NIK_SECRET wajib diisi di production/);
+  } finally {
+    env.isProduction = prevProd;
+    env.security.nikSecret = prevNikSecret;
+    env.auth.jwtSecret = prevJwtSecret;
+  }
 });
 
-test('PUT /provider/nik: simpan terenkripsi + hash, tolak duplikat/format salah, tidak bocor ke publik', async () => {
-  const { app, providers } = setup({ verification: 'verified' });
+test('PUT /provider/nik: simpan terenkripsi + hash, tolak duplikat/format salah/verified, tidak bocor ke publik', async () => {
+  const { app, providers } = setup({ verification: 'pending' });
   const nik = '3275011205950001';
 
   const saved = await request(app)
@@ -444,14 +461,24 @@ test('PUT /provider/nik: simpan terenkripsi + hash, tolak duplikat/format salah,
     .set('Authorization', bearer(providerUser));
   assert.equal(own.status, 200);
   assert.equal(own.body.data.has_nik, true);
+  assert.equal(own.body.data.nik_masked, '3275••••••••0001');
   assert.ok(!JSON.stringify(own.body).includes(nik));
   assert.equal(own.body.data.nik_encrypted, undefined);
   assert.equal(own.body.data.nik_hash, undefined);
 
+  providers.profile.verification_status = 'verified';
   const pub = await request(app).get(`/api/v1/providers/${providers.profile.id}`);
   assert.equal(pub.status, 200);
   assert.ok(!JSON.stringify(pub.body).includes('nik'));
 
+  const locked = await request(app)
+    .put('/api/v1/provider/nik')
+    .set('Authorization', bearer(providerUser))
+    .send({ nik: '3275011205950002' });
+  assert.equal(locked.status, 409);
+  assert.equal(locked.body.error.code, 'CONFLICT');
+
+  providers.profile.verification_status = 'pending';
   const dupHash = hashNik('3275011205950099');
   providers.usedHashes.add(dupHash);
   const dup = await request(app)

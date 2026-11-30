@@ -692,6 +692,22 @@ test('GET /admin/audit: jejak aksi admin terbaru dulu, filter aksi dan target', 
   assert.equal(bad.status, 400);
   assert.deepEqual(bad.body.error.details.map((d) => d.field).sort(), ['action', 'admin_id']);
 
+  const nikAudit = await request(app)
+    .get('/api/v1/admin/audit?action=view_provider_nik')
+    .set('Authorization', bearer(admin));
+  assert.equal(nikAudit.status, 200);
+  assert.deepEqual(repo.listCalls[1], [
+    'audit',
+    {
+      action: 'view_provider_nik',
+      targetType: undefined,
+      targetId: undefined,
+      adminId: undefined,
+      page: 1,
+      limit: 12,
+    },
+  ]);
+
   const forbidden = await request(app)
     .get('/api/v1/admin/audit')
     .set('Authorization', bearer(provider));

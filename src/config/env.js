@@ -37,7 +37,7 @@ const env = {
   },
   security: {
     // Secret terpisah untuk enkripsi (AES-256-GCM) dan hash (HMAC-SHA256) NIK penyedia.
-    // Jika kosong di development/test, modul nik.js memakai JWT_SECRET atau secret sementara.
+    // Wajib diisi terpisah di production; di development/test boleh fallback ke JWT_SECRET.
     nikSecret: process.env.NIK_SECRET || '',
   },
 };

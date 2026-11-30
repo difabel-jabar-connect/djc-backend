@@ -103,6 +103,8 @@ services:
       DB_PASSWORD: ${DB_PASSWORD:-djcpass}
       DB_NAME: ${DB_NAME:-difabel_jabar_connect}
       REDIS_URL: redis://redis:6379
+      JWT_SECRET: ${JWT_SECRET:-dev-jwt-secret-local-only}
+      NIK_SECRET: ${NIK_SECRET:-dev-nik-secret-local-only}
       CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:5173}
       FRONTEND_URL: ${FRONTEND_URL:-http://localhost:5173}
     ports:

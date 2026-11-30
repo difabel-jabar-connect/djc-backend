@@ -243,6 +243,13 @@ function createProviderSelfRouter({ providers, reviews, users }) {
   router.put('/nik', async (req, res) => {
     const body = validate(nikSchema, req.body);
     const current = await ownProfile(req);
+    if (current.verification_status === 'verified') {
+      throw new ApiError(
+        409,
+        'CONFLICT',
+        'NIK untuk akun yang sudah terverifikasi tidak dapat diubah.',
+      );
+    }
     let submittedAt;
     try {
       submittedAt = await providers.updateNik(current.id, {

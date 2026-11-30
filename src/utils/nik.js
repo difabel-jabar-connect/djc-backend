@@ -8,11 +8,11 @@ const TAG_BYTES = 16;
 let devSecret;
 
 function getMasterSecret() {
-  const configured = env.security.nikSecret || env.auth.jwtSecret;
-  if (configured) return configured;
+  if (env.security.nikSecret) return env.security.nikSecret;
   if (env.isProduction) {
-    throw new Error('NIK_SECRET atau JWT_SECRET wajib diisi di production.');
+    throw new Error('NIK_SECRET wajib diisi di production.');
   }
+  if (env.auth.jwtSecret) return env.auth.jwtSecret;
   if (!devSecret) {
     devSecret = crypto.randomBytes(48).toString('hex');
   }
