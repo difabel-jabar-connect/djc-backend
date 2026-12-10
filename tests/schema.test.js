@@ -8,7 +8,7 @@ const { randomUUID } = require('node:crypto');
 
 const skip = process.env.DB_TEST !== '1';
 
-test('skema 14 tabel dan constraint utama', { skip }, async (t) => {
+test('skema tabel dan constraint utama', { skip }, async (t) => {
   const knex = require('knex')(require('../knexfile'));
   t.after(() => knex.destroy());
 
@@ -20,13 +20,22 @@ test('skema 14 tabel dan constraint utama', { skip }, async (t) => {
   );
   assert.deepEqual(tables.map((row) => row.name).sort(), [
     'admin_actions',
+    'app_clock',
+    'bank_account_otps',
     'booking_messages',
     'booking_status_history',
     'bookings',
     'categories',
+    'gateway_events',
+    'ledger_entries',
+    'mock_gateway_invoices',
+    'mock_gateway_settings',
+    'mock_gateway_transfers',
+    'payments',
+    'payouts',
     'portfolio_items',
     'provider_availability',
-    'provider_payment_accounts',
+    'provider_bank_accounts',
     'provider_profiles',
     'provider_skills',
     'reviews',
@@ -108,16 +117,18 @@ test('skema 14 tabel dan constraint utama', { skip }, async (t) => {
       unit_price_snapshot: 50000,
       quantity: 1,
       estimated_total: 50000,
+      price_total: 50000,
+      commission_amount: 5000,
       ...overrides,
     };
   }
 
-  await t.test('booking valid tersimpan dengan status requested', () =>
+  await t.test('booking valid tersimpan dengan status pending_payment', () =>
     inTransaction(async (trx) => {
       const ids = await insertBase(trx);
       await trx('bookings').insert(booking(ids));
       const row = await trx('bookings').where({ id: ids.booking }).first();
-      assert.equal(row.status, 'requested');
+      assert.equal(row.status, 'pending_payment');
     }),
   );
 
@@ -171,15 +182,95 @@ test('skema 14 tabel dan constraint utama', { skip }, async (t) => {
     }),
   );
 
-  await t.test('rejected wajib status_reason', () =>
+  await t.test('refunded oleh provider wajib status_reason', () =>
     inTransaction(async (trx) => {
       const ids = await insertBase(trx);
       await assert.rejects(
-        trx('bookings').insert(booking(ids, { status: 'rejected' })),
+        trx('bookings').insert(booking(ids, { status: 'refunded', cancelled_by: 'provider' })),
         /bookings_status_reason_check/,
       );
     }),
   );
+
+  await t.test('commission_amount tidak boleh melebihi price_total', () =>
+    inTransaction(async (trx) => {
+      const ids = await insertBase(trx);
+      await assert.rejects(
+        trx('bookings').insert(booking(ids, { price_total: 50000, commission_amount: 50001 })),
+        /bookings_commission_check/,
+      );
+    }),
+  );
+
+  await t.test('payouts net_amount = amount - fee', () =>
+    inTransaction(async (trx) => {
+      const ids = await insertBase(trx);
+      const bankAccountId = randomUUID();
+      await trx('provider_bank_accounts').insert({
+        id: bankAccountId,
+        provider_id: ids.provider,
+        bank_code: 'BCA',
+        account_number_encrypted: 'v1:iv:tag:cipher',
+        account_last4: '1234',
+        holder_name: 'Provider Tes',
+        status: 'active',
+      });
+      await assert.rejects(
+        trx('payouts').insert({
+          id: randomUUID(),
+          provider_id: ids.provider,
+          idempotency_key: 'payout-tes-001',
+          source: 'manual',
+          amount: 100000,
+          fee: 2500,
+          net_amount: 99000,
+          bank_account_id: bankAccountId,
+          status: 'requested',
+          requested_at: new Date(),
+        }),
+        /payouts_amount_check/,
+      );
+    }),
+  );
+
+  await t.test('ledger dedupe_key unik', () =>
+    inTransaction(async (trx) => {
+      const ids = await insertBase(trx);
+      await trx('bookings').insert(booking(ids, { status: 'completed', final_total: 50000 }));
+      const dedupeKey = `${ids.booking}:earning`;
+      await trx('ledger_entries').insert({
+        id: randomUUID(),
+        provider_id: ids.provider,
+        booking_id: ids.booking,
+        type: 'earning',
+        amount: 50000,
+        available_at: new Date(),
+        dedupe_key: dedupeKey,
+      });
+      await assert.rejects(
+        trx('ledger_entries').insert({
+          id: randomUUID(),
+          provider_id: ids.provider,
+          booking_id: ids.booking,
+          type: 'earning',
+          amount: 50000,
+          available_at: new Date(),
+          dedupe_key: dedupeKey,
+        }),
+        /ledger_entries_dedupe_key_unique/,
+      );
+    }),
+  );
+
+  await t.test('app_clock dan mock_gateway_settings berisi baris id 1', async () => {
+    const clockRow = await knex('app_clock').where({ id: 1 }).first();
+    assert.ok(clockRow);
+    assert.equal(Number(clockRow.offset_ms), 0);
+
+    const settingsRow = await knex('mock_gateway_settings').where({ id: 1 }).first();
+    assert.ok(settingsRow);
+    assert.equal(settingsRow.next_transfer_outcome, null);
+  });
 
   await t.test('rating review 1 sampai 5', () =>
     inTransaction(async (trx) => {

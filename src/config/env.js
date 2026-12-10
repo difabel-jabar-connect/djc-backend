@@ -90,4 +90,28 @@ env.app = {
 env.isProduction = env.nodeEnv === 'production';
 env.isTest = env.nodeEnv === 'test';
 
+// Alur pembayaran lewat platform (docs/payment-flow.md §1). Angka di bawah hanya untuk dummy.
+env.payments = {
+  gateway: process.env.PAYMENT_GATEWAY || 'mock',
+  mockSecret:
+    process.env.MOCK_GATEWAY_SECRET ||
+    (env.isProduction ? '' : env.auth.jwtSecret || 'djc-dev-mock-gateway'),
+  apiPublicUrl: (process.env.API_PUBLIC_URL || `http://localhost:${env.port}`).replace(/\/+$/, ''),
+  webhookUrl:
+    process.env.MOCK_GATEWAY_WEBHOOK_URL || `http://localhost:${env.port}/api/v1/payments/webhook`,
+  transferDelayMs: toInt(process.env.MOCK_TRANSFER_DELAY_MS, 3000),
+  commissionBp: toInt(process.env.COMMISSION_BP, 1000),
+  paymentWindowMinutes: toInt(process.env.PAYMENT_WINDOW_MINUTES, 30),
+  confirmWindowHours: toInt(process.env.CONFIRM_WINDOW_HOURS, 24),
+  holdDays: toInt(process.env.HOLD_DAYS, 3),
+  payoutMin: toInt(process.env.PAYOUT_MIN, 50000),
+  payoutFee: toInt(process.env.PAYOUT_FEE, 2500),
+  bankCooldownHours: toInt(process.env.BANK_COOLDOWN_HOURS, 24),
+  payoutStuckMinutes: toInt(process.env.PAYOUT_STUCK_MINUTES, 30),
+  jobsIntervalSeconds: toInt(process.env.JOBS_INTERVAL_SECONDS, 60),
+};
+env.payments.mockEnabled = env.payments.gateway === 'mock';
+env.devSimulation =
+  !env.isProduction && String(process.env.DEV_SIMULATION ?? 'true').toLowerCase() !== 'false';
+
 module.exports = env;

@@ -23,6 +23,8 @@ const { createGoogleOAuth } = require('./services/googleOAuth');
 const { createChatHub } = require('./services/chat');
 const { createRateLimitStore } = require('./services/rateLimitStore');
 const { createTokenBlacklist } = require('./services/tokenBlacklist');
+const { createGateway } = require('./payments/gateway');
+const { createMockGatewayPageRouter } = require('./routes/mockGatewayPage');
 const { ApiError } = require('./utils/response');
 const createApiRouter = require('./routes');
 const notFound = require('./middlewares/notFound');
@@ -43,6 +45,7 @@ function createApp({
   admin = adminRepository,
   chat = chatRepository,
   paymentAccounts = paymentAccountRepository,
+  gateway = createGateway(),
   // Penghubung ke Socket.io; server.js memasang io ke hub yang sama (src/realtime/chatSocket.js).
   chatHub = createChatHub(),
   mailer = defaultMailer,
@@ -59,6 +62,10 @@ function createApp({
   resetLimit,
   apiLimit = env.isTest ? 0 : 300,
 } = {}) {
+  if (env.isProduction && env.payments.mockEnabled) {
+    throw new Error('PAYMENT_GATEWAY=mock tidak boleh dipakai di production.');
+  }
+
   const app = express();
 
   app.locals.tokenBlacklist = tokenBlacklist;
@@ -85,6 +92,10 @@ function createApp({
   const uploadPaths = /^\/api\/v1\/(provider\/(photo|portfolio|payment-accounts)|me\/photo)\/?$/;
   app.use((req, res, next) => (uploadPaths.test(req.path) ? next() : jsonBody(req, res, next)));
   app.use(cookieParser());
+
+  if (env.payments.mockEnabled && !env.isProduction) {
+    app.use('/mock-gateway', createMockGatewayPageRouter({ gateway }));
+  }
 
   // OWASP A02: cegah caching browser/proxy untuk respons API sensitif/terautentikasi.
   app.use('/api/v1', (req, res, next) => {
@@ -131,6 +142,7 @@ function createApp({
       admin,
       chat,
       paymentAccounts,
+      gateway,
       chatHub,
       mailer,
       cloudinary,
