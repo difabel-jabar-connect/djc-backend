@@ -1,8 +1,9 @@
 # Layanan pendukung & stack development lokal yang seragam (Docker Compose v5).
 #
-#   docker compose up -d                         -> Redis saja (API & MySQL jalan lokal)
-#   docker compose --profile full up --watch     -> Redis + MySQL 8.4 + Auto-Migrate + API (live reload)
-#   docker compose --profile seed run --rm seed  -> Isi data dummy demo (hapus data lama!)
+#   docker compose up -d                                        -> Redis saja (API & MySQL jalan lokal)
+#   docker compose --profile full up --watch                    -> Redis + MySQL 8.4 + Auto-Migrate + API (live reload)
+#   docker compose --profile seed run --rm seed                 -> Isi data minimal: admin + kategori (hapus data lama!)
+#   SEED_SET=demo docker compose --profile seed run --rm seed   -> Isi data contoh/demo (hapus data lama!)
 #
 # MySQL Docker dibuka di port host 3308 supaya tidak bentrok dengan MySQL lokal di 3306/3307.
 name: djc
@@ -77,6 +78,7 @@ services:
       DB_USER: ${DB_USER:-djc}
       DB_PASSWORD: ${DB_PASSWORD:-djcpass}
       DB_NAME: ${DB_NAME:-difabel_jabar_connect}
+      SEED_SET: ${SEED_SET:-minimal}
       SEED_PASSWORD: ${SEED_PASSWORD:-Demo12345}
     command: ['npx', 'knex', 'seed:run']
     depends_on:

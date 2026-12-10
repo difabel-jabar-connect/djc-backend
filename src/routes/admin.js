@@ -6,6 +6,7 @@ const { requireAuth, requireRole, requireActiveUser } = require('../middlewares/
 const { ApiError, sendSuccess } = require('../utils/response');
 const { validate } = require('../utils/validate');
 const { decryptNik } = require('../utils/nik');
+const { createDisputeRefund } = require('../services/disputeRefund');
 
 const BOOKING_STATUSES = [
   'pending_payment',
@@ -202,9 +203,12 @@ function createAdminRouter({
   ledger,
   gateway,
   now = () => new Date(),
+  disputeRefund,
 }) {
   const router = express.Router();
   router.use(requireAuth, requireRole('admin'), requireActiveUser({ users }));
+  const refundService =
+    disputeRefund ?? createDisputeRefund({ bookings, payments, ledger, gateway, admin, now });
 
   async function load(find, id, what) {
     const row = idSchema.safeParse(id).success ? await find(id) : null;
@@ -405,67 +409,10 @@ function createAdminRouter({
   // POST /admin/bookings/:id/refund — refund sengketa pesanan selesai + clawback pendapatan mitra
   router.post('/bookings/:id/refund', async (req, res) => {
     const { reason } = validate(refundBookingSchema, req.body ?? {});
-    const existing = idSchema.safeParse(req.params.id).success
-      ? await bookings.findById(req.params.id)
-      : null;
-    if (!existing) throw notFound('Pesanan');
-
-    const at = now();
-    let clawback = 0;
-    const updated = await bookings.transition(existing.id, {
-      to: 'refunded',
-      changedBy: req.auth.userId,
-      decide: (current) => {
-        if (!current) throw notFound('Pesanan');
-        if (current.status !== 'completed') {
-          throw new ApiError(
-            409,
-            'INVALID_TRANSITION',
-            'Hanya pesanan selesai yang bisa direfund admin.',
-          );
-        }
-        clawback = Number(current.price_total) - Number(current.commission_amount);
-        return {
-          changes: { cancelled_by: 'admin', status_reason: reason, refunded_at: at },
-          reason,
-          effects: async (connection, cur) => {
-            const payment = await payments.findSucceededForUpdate(connection, cur.id);
-            if (!payment) {
-              throw new ApiError(
-                409,
-                'PAYMENT_NOT_FOUND',
-                'Data pembayaran pesanan ini tidak ditemukan.',
-              );
-            }
-            try {
-              await gateway.refund({
-                invoiceId: payment.gateway_invoice_id,
-                amount: Number(payment.amount),
-              });
-            } catch {
-              throw new ApiError(502, 'GATEWAY_ERROR', 'Refund gagal diproses. Silakan coba lagi.');
-            }
-            await payments.setStatus(connection, payment.id, {
-              from: 'succeeded',
-              to: 'refunded',
-              at,
-            });
-            await ledger.insertClawback(connection, {
-              providerId: cur.provider_id,
-              bookingId: cur.id,
-              amount: clawback,
-              availableAt: at,
-            });
-            await admin.recordAction(connection, {
-              adminId: req.auth.userId,
-              action: 'refund_booking',
-              targetType: 'booking',
-              targetId: cur.id,
-              note: reason,
-            });
-          },
-        };
-      },
+    const { booking: updated, clawback } = await refundService.refund({
+      bookingId: req.params.id,
+      adminId: req.auth.userId,
+      reason,
     });
 
     return sendSuccess(res, {

@@ -1,55 +1,25 @@
-// Data dummy minimum sesuai docs/technical/data-model.md bagian "Data dummy minimum"
-// (SP1-09): 10 user, 6 provider di 6 kota, 8 kategori, 8 keterampilan, 8 layanan,
-// 7 booking (satu per status, 2 completed), 18 riwayat status, 2 review, 6 aksi admin,
-// dan 9 pesan chat booking (BE-10).
+// Data dummy demo sesuai docs/payment-flow.md: 10 user, 6 provider di 6 kota, 8 kategori,
+// 8 keterampilan, 8 layanan, 7 booking (menggunakan status alur pembayaran baru, 2 completed),
+// 18 riwayat status, 4 pembayaran succeeded, 4 entri ledger, 2 review, 6 aksi admin,
+// dan 9 pesan chat booking.
 //
-// Seeder ini MENGHAPUS semua data di 13 tabel lalu mengisi ulang. ID dibuat
+// Seeder ini MENGHAPUS semua data di tabel TABLES lalu mengisi ulang. ID dibuat
 // deterministik (UUID v5 dari nama) supaya URL profil tetap sama setiap seed ulang.
 // Tanggal booking dihitung relatif dari hari ini (WIB) agar status tetap masuk akal.
 
-const { createHash } = require('node:crypto');
 const bcrypt = require('bcryptjs');
 const env = require('../../src/config/env');
+const { TABLES, CATEGORIES, SKILLS, id } = require('../seed-data/catalog');
 
 const DEMO_PASSWORD = process.env.SEED_PASSWORD || 'Demo12345';
-
-// Urutan hapus: anak dulu, induk terakhir.
-const TABLES = [
-  'booking_messages',
-  'admin_actions',
-  'reviews',
-  'booking_status_history',
-  'bookings',
-  'services',
-  'portfolio_items',
-  'provider_availability',
-  'provider_skills',
-  'provider_profiles',
-  'skills',
-  'categories',
-  'users',
-];
-
-const NAMESPACE = 'difabel-jabar-connect/seed';
-
-/** UUID v5-style yang stabil dari sebuah kunci, mis. id('user:budi'). */
-function id(key) {
-  const hash = createHash('sha1').update(`${NAMESPACE}:${key}`).digest('hex');
-  const variant = ((parseInt(hash[16], 16) & 0x3) | 0x8).toString(16);
-  return [
-    hash.slice(0, 8),
-    hash.slice(8, 12),
-    `5${hash.slice(13, 16)}`,
-    `${variant}${hash.slice(17, 20)}`,
-    hash.slice(20, 32),
-  ].join('-');
-}
 
 /** Koordinat publik: dibulatkan 2 desimal (~1 km), keputusan #8 data-model. */
 const roundCoord = (value) => Math.round(value * 100) / 100;
 
-const HOUR = 60 * 60 * 1000;
+const MINUTE = 60 * 1000;
+const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
+const PAID_STATUSES = new Set(['paid', 'in_progress', 'completed']);
 
 /** Tanggal kalender WIB (YYYY-MM-DD) untuk hari ini + offset hari. */
 function wibDate(offsetDays, { skipSunday = false } = {}) {
@@ -62,36 +32,12 @@ function wibDate(offsetDays, { skipSunday = false } = {}) {
   return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jakarta' }).format(date);
 }
 
-const ago = (ms) => new Date(Date.now() - ms);
-
 const ADMIN = { key: 'admin', name: 'Pengelola UPTD PPSGHD', email: 'admin@djc.test' };
 
 const CUSTOMERS = [
   { key: 'budi', name: 'Budi Santoso', email: 'budi@djc.test' },
   { key: 'ani', name: 'Ani Wulandari', email: 'ani@djc.test' },
   { key: 'citra', name: 'Citra Pratiwi', email: 'citra@djc.test' },
-];
-
-const CATEGORIES = [
-  { slug: 'kebersihan', name: 'Kebersihan' },
-  { slug: 'servis-elektronik', name: 'Servis Elektronik' },
-  { slug: 'jahit', name: 'Jahit' },
-  { slug: 'kuliner', name: 'Kuliner' },
-  { slug: 'kerajinan', name: 'Kerajinan' },
-  { slug: 'desain', name: 'Desain' },
-  { slug: 'terapi', name: 'Terapi' },
-  { slug: 'lainnya', name: 'Lainnya' },
-];
-
-const SKILLS = [
-  { slug: 'servis-elektronik', name: 'Servis elektronik' },
-  { slug: 'instalasi-listrik', name: 'Instalasi listrik' },
-  { slug: 'menjahit', name: 'Menjahit' },
-  { slug: 'permak-pakaian', name: 'Permak pakaian' },
-  { slug: 'kebersihan-rumah', name: 'Kebersihan rumah' },
-  { slug: 'memasak', name: 'Memasak' },
-  { slug: 'kerajinan-tangan', name: 'Kerajinan tangan' },
-  { slug: 'terapi-pijat', name: 'Terapi pijat' },
 ];
 
 // Koordinat = titik pusat kota (perkiraan), bukan alamat nyata.
@@ -333,26 +279,26 @@ const BOOKINGS = [
     customer: 'budi',
     service: 's5',
     mode: 'at_customer',
-    status: 'requested',
+    status: 'pending_payment',
     quantity: 3,
     date: wibDate(3),
     start: '09:00',
     note: 'Fokus bersihkan dapur dan kamar mandi.',
-    history: [['requested', 'customer', 2]],
+    history: [['pending_payment', 'customer', 2]],
   },
   {
     code: 'DJC-0002',
     customer: 'ani',
     service: 's3',
     mode: 'at_provider',
-    status: 'accepted',
+    status: 'paid',
     quantity: 1,
     date: wibDate(2, { skipSunday: true }),
     start: '10:00',
     note: 'Permak dua celana, dipotong 3 cm.',
     history: [
-      ['requested', 'customer', 20],
-      ['accepted', 'provider', 18],
+      ['pending_payment', 'customer', 20],
+      ['paid', null, 19.75],
     ],
   },
   {
@@ -366,8 +312,8 @@ const BOOKINGS = [
     start: '13:00',
     note: 'Masak untuk arisan 15 orang.',
     history: [
-      ['requested', 'customer', 72],
-      ['accepted', 'provider', 70],
+      ['pending_payment', 'customer', 72],
+      ['paid', null, 71.75],
       ['in_progress', 'provider', 1],
     ],
   },
@@ -380,12 +326,11 @@ const BOOKINGS = [
     quantity: 1,
     date: wibDate(-7, { skipSunday: true }),
     start: '09:00',
-    finalTotal: 50000,
     history: [
-      ['requested', 'customer', 10 * 24],
-      ['accepted', 'provider', 10 * 24 - 2],
+      ['pending_payment', 'customer', 10 * 24],
+      ['paid', null, 10 * 24 - 0.25],
       ['in_progress', 'provider', 7 * 24],
-      ['completed', 'provider', 7 * 24 - 1],
+      ['completed', 'customer', 7 * 24 - 1],
     ],
   },
   {
@@ -398,12 +343,11 @@ const BOOKINGS = [
     date: wibDate(-14, { skipSunday: true }),
     start: '10:00',
     note: 'Rice cooker tidak panas.',
-    finalTotal: 110000,
     history: [
-      ['requested', 'customer', 16 * 24],
-      ['accepted', 'provider', 16 * 24 - 3],
+      ['pending_payment', 'customer', 16 * 24],
+      ['paid', null, 16 * 24 - 0.25],
       ['in_progress', 'provider', 14 * 24],
-      ['completed', 'provider', 14 * 24 - 2],
+      ['completed', 'customer', 14 * 24 - 2],
     ],
   },
   {
@@ -411,14 +355,14 @@ const BOOKINGS = [
     customer: 'citra',
     service: 's4',
     mode: 'at_provider',
-    status: 'rejected',
+    status: 'expired',
     quantity: 1,
     date: wibDate(5, { skipSunday: true }),
     start: '10:00',
-    reason: 'Kapasitas jahitan bulan ini sudah penuh.',
+    reason: 'Batas waktu pembayaran habis.',
     history: [
-      ['requested', 'customer', 30],
-      ['rejected', 'provider', 26],
+      ['pending_payment', 'customer', 30],
+      ['expired', null, 29.5],
     ],
   },
   {
@@ -433,8 +377,8 @@ const BOOKINGS = [
     start: '09:00',
     reason: 'Jadwal di rumah berubah.',
     history: [
-      ['requested', 'customer', 50],
-      ['cancelled', 'customer', 48],
+      ['pending_payment', 'customer', 50],
+      ['cancelled', 'customer', 49.75],
     ],
   },
 ];
@@ -493,6 +437,8 @@ exports.seed = async function seed(knex) {
     throw new Error('Seeder menghapus semua data. Di production jalankan dengan SEED_FORCE=1.');
   }
 
+  const nowMs = Date.now();
+  const ago = (ms) => new Date(nowMs - ms);
   const passwordHash = await bcrypt.hash(DEMO_PASSWORD, env.auth.bcryptSaltRounds);
   const adminId = id(`user:${ADMIN.key}`);
   const providerById = Object.fromEntries(PROVIDERS.map((p) => [p.key, p]));
@@ -597,6 +543,7 @@ exports.seed = async function seed(knex) {
     for (const b of BOOKINGS) {
       const service = serviceByKey[b.service];
       const bookingId = id(`booking:${b.code}`);
+      const providerId = id(`provider:${service.provider}`);
       const actor = (who) =>
         who === 'customer'
           ? id(`user:${b.customer}`)
@@ -606,12 +553,26 @@ exports.seed = async function seed(knex) {
       const location = b.mode === 'at_customer' ? CUSTOMER_LOCATIONS[b.customer] : null;
       const createdAt = ago(b.history[0][2] * HOUR);
       const updatedAt = ago(b.history[b.history.length - 1][2] * HOUR);
+      const estimatedTotal = Math.round(service.price * b.quantity);
+      const priceTotal = estimatedTotal;
+      const commissionAmount = Math.round(priceTotal * 0.1);
+
+      const paidStep = b.history.find(([status]) => status === 'paid');
+      const completedStep = b.history.find(([status]) => status === 'completed');
+      const paymentDueAt =
+        b.status === 'pending_payment'
+          ? new Date(nowMs + 30 * MINUTE)
+          : new Date(createdAt.getTime() + 30 * MINUTE);
+      const paidAt = paidStep ? ago(paidStep[2] * HOUR) : null;
+      const completedAt = completedStep ? ago(completedStep[2] * HOUR) : null;
+      const providerDoneAt = completedAt ? new Date(completedAt.getTime() - 30 * MINUTE) : null;
+      const confirmDueAt = providerDoneAt ? new Date(providerDoneAt.getTime() + 24 * HOUR) : null;
 
       await trx('bookings').insert({
         id: bookingId,
         code: b.code,
         customer_id: id(`user:${b.customer}`),
-        provider_id: id(`provider:${service.provider}`),
+        provider_id: providerId,
         service_id: id(`service:${b.service}`),
         scheduled_date: b.date,
         start_time: b.start,
@@ -622,11 +583,19 @@ exports.seed = async function seed(knex) {
         pricing_type_snapshot: service.pricing,
         unit_price_snapshot: service.price,
         quantity: b.quantity,
-        estimated_total: service.price * b.quantity,
-        final_total: b.finalTotal ?? null,
+        estimated_total: estimatedTotal,
+        final_total: b.status === 'completed' ? priceTotal : null,
+        price_total: priceTotal,
+        commission_amount: commissionAmount,
         status: b.status,
         cancelled_by: b.cancelledBy ?? null,
         status_reason: b.reason ?? null,
+        payment_due_at: paymentDueAt,
+        paid_at: paidAt,
+        provider_done_at: providerDoneAt,
+        confirm_due_at: confirmDueAt,
+        completed_at: completedAt,
+        refunded_at: null,
         created_at: createdAt,
         updated_at: updatedAt,
       });
@@ -638,10 +607,60 @@ exports.seed = async function seed(knex) {
           from_status: i === 0 ? null : b.history[i - 1][0],
           to_status: toStatus,
           changed_by: actor(who),
-          reason: ['rejected', 'cancelled'].includes(toStatus) ? (b.reason ?? null) : null,
+          reason: ['expired', 'cancelled', 'refunded'].includes(toStatus)
+            ? (b.reason ?? null)
+            : null,
           created_at: ago(hoursAgo * HOUR),
         })),
       );
+
+      if (PAID_STATUSES.has(b.status)) {
+        const invoiceId = `inv_seed_${b.code}`;
+        await trx('payments').insert({
+          id: id(`payment:${b.code}`),
+          booking_id: bookingId,
+          gateway: 'mock',
+          gateway_invoice_id: invoiceId,
+          amount: priceTotal,
+          status: 'succeeded',
+          pay_url: `http://localhost:5000/mock-gateway/pay/${invoiceId}`,
+          expires_at: paymentDueAt,
+          paid_at: paidAt,
+          refunded_at: null,
+          created_at: createdAt,
+          updated_at: paidAt,
+        });
+      }
+
+      if (b.status === 'completed') {
+        const availableAt = new Date(completedAt.getTime() + 3 * DAY);
+        await trx('ledger_entries').insert([
+          {
+            id: id(`ledger:${b.code}:earning`),
+            provider_id: providerId,
+            booking_id: bookingId,
+            payout_id: null,
+            type: 'earning',
+            amount: priceTotal,
+            available_at: availableAt,
+            dedupe_key: `${bookingId}:earning`,
+            note: 'Pendapatan pesanan',
+            created_at: completedAt,
+          },
+          {
+            id: id(`ledger:${b.code}:commission`),
+            provider_id: providerId,
+            booking_id: bookingId,
+            payout_id: null,
+            type: 'commission',
+            amount: -commissionAmount,
+            available_at: availableAt,
+            dedupe_key: `${bookingId}:commission`,
+            note: 'Komisi platform',
+            created_at: completedAt,
+          },
+        ]);
+      }
     }
 
     await trx('booking_messages').insert(
@@ -720,6 +739,9 @@ exports.seed = async function seed(knex) {
         created_at: ago(4 * DAY),
       },
     ]);
+
+    await trx('app_clock').update({ offset_ms: 0 });
+    await trx('mock_gateway_settings').update({ next_transfer_outcome: null });
   });
 
   function user(person, role) {
@@ -729,6 +751,7 @@ exports.seed = async function seed(knex) {
       full_name: person.name,
       email: person.email,
       password_hash: passwordHash,
+      status: 'active',
     };
   }
 };
