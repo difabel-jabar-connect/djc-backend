@@ -68,6 +68,23 @@ async function listSlotsForDay(providerId, dayOfWeek) {
   }));
 }
 
+/**
+ * Rentang jam yang sudah dipegang pesanan lain pada tanggal itu (W6): `paid`, `in_progress`,
+ * dan `pending_payment` yang batas bayarnya belum lewat. Tanpa data pelanggan apa pun.
+ */
+async function listBookedRanges(providerId, date, now) {
+  const [rows] = await db.getPool().query(
+    `SELECT TIME_FORMAT(start_time, '%H:%i') AS start_time,
+            TIME_FORMAT(ADDTIME(start_time, SEC_TO_TIME(ROUND(quantity * 3600))), '%H:%i') AS end_time
+     FROM bookings
+     WHERE provider_id = ? AND scheduled_date = ?
+       AND (status IN ('paid', 'in_progress') OR (status = 'pending_payment' AND payment_due_at > ?))
+     ORDER BY start_time`,
+    [providerId, date, now],
+  );
+  return rows.map((row) => ({ start_time: row.start_time, end_time: row.end_time }));
+}
+
 async function findProviderProfileId(userId) {
   const [rows] = await db
     .getPool()
@@ -433,6 +450,7 @@ async function autoConfirmOne(id, now, holdDays) {
 module.exports = {
   findBookableService,
   listSlotsForDay,
+  listBookedRanges,
   findProviderProfileId,
   create,
   findById,

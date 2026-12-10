@@ -2,7 +2,8 @@ const express = require('express');
 const cors = require('cors');
 const cookieParser = require('cookie-parser');
 const helmet = require('helmet');
-const { rateLimit } = require('express-rate-limit');
+const { rateLimit, ipKeyGenerator } = require('express-rate-limit');
+const { COOKIE_NAME, verifyToken } = require('./utils/token');
 const env = require('./config/env');
 const db = require('./config/db');
 const redisClient = require('./config/redis');
@@ -124,13 +125,26 @@ function createApp({
     next();
   });
 
-  // OWASP A04: batas permintaan API global per IP (15 menit).
+  // OWASP A04: batas permintaan API global per 15 menit. Pengguna yang login dihitung per akun
+  // (W11: banyak pengguna bisa berbagi satu IP kampus/kantor, dan halaman menunggu pembayaran
+  // melakukan polling); tamu dihitung per IP.
+  const sessionUserId = (req) => {
+    const header = req.get('authorization');
+    const token = header?.startsWith('Bearer ')
+      ? header.slice(7).trim()
+      : req.cookies?.[COOKIE_NAME];
+    return token ? (verifyToken(token)?.sub ?? null) : null;
+  };
   if (apiLimit > 0) {
     app.use(
       '/api/v1',
       rateLimit({
         windowMs: 15 * 60 * 1000,
-        limit: apiLimit,
+        limit: (req) => (sessionUserId(req) ? apiLimit * 2 : apiLimit),
+        keyGenerator: (req) => {
+          const userId = sessionUserId(req);
+          return userId ? `user:${userId}` : `ip:${ipKeyGenerator(req.ip)}`;
+        },
         store: createRateLimitStore({ redis, prefix: `${env.redis.prefix}rl:api:` }),
         standardHeaders: 'draft-8',
         legacyHeaders: false,

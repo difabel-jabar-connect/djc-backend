@@ -33,7 +33,8 @@ const timeWibFormatter = new Intl.DateTimeFormat('id-ID', {
 });
 
 function formatRupiah(amount) {
-  return rupiahFormatter.format(Number(amount));
+  // Intl id-ID memberi spasi tak terputus setelah "Rp"; disamakan dengan tampilan FE (Rp50.000).
+  return rupiahFormatter.format(Number(amount)).replace(/\s/g, '');
 }
 
 function formatWibDateTime(value) {

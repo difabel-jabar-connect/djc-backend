@@ -179,8 +179,21 @@ async function sendReviewPage(res, reviews, providerId, query, options) {
 }
 
 /** P3 GET /providers/:id (publik, hanya koordinat kasar) dan ulasannya. */
-function createProvidersRouter({ providers, reviews }) {
+function createProvidersRouter({ providers, reviews, bookings, now = () => new Date() }) {
   const router = express.Router();
+
+  // GET /providers/:id/booked-slots?date=YYYY-MM-DD: jam yang sudah terisi (W6), publik,
+  // hanya rentang waktu tanpa data pelanggan, agar jadwal penuh tidak ditawarkan di langkah 2.
+  router.get('/:id/booked-slots', async (req, res) => {
+    const { date } = validate(
+      z.object({ date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Tanggal berformat YYYY-MM-DD.') }),
+      req.query,
+    );
+    const visible =
+      idSchema.safeParse(req.params.id).success && (await reviews.isPublicProvider(req.params.id));
+    if (!visible) throw new ApiError(404, 'NOT_FOUND', 'Penyedia jasa tidak ditemukan.');
+    return sendSuccess(res, await bookings.listBookedRanges(req.params.id, date, now()));
+  });
 
   // P4 GET /providers/:id/reviews: ulasan publik (yang disembunyikan admin tidak ikut).
   router.get('/:id/reviews', async (req, res) => {

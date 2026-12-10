@@ -219,6 +219,8 @@ function toBooking(row, viewer, { now = new Date(), payUrl } = {}) {
       created_at: entry.created_at,
     }));
   }
+  // W13: jam server agar hitung mundur di klien tidak bergantung jam perangkat.
+  booking.server_now = now.toISOString();
   return booking;
 }
 
