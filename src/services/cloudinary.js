@@ -23,6 +23,8 @@ function sign(params, apiSecret) {
  * `fetchImpl` dapat diganti saat testing supaya tes tidak memanggil Cloudinary,
  * mis. createCloudinary({ config, fetchImpl: fakeFetch }).
  */
+const MAX_UPLOAD_ATTEMPTS = 3;
+
 function createCloudinary({
   config = env.cloudinary,
   fetchImpl = (...args) => fetch(...args),
@@ -49,14 +51,21 @@ function createCloudinary({
     });
 
     const url = `https://api.cloudinary.com/v1_1/${encodeURIComponent(config.cloudName)}/image/upload`;
-    // Gangguan jaringan sesaat ("fetch failed") dicoba ulang sekali; respons error dari Cloudinary
+    // Gangguan jaringan sesaat ("fetch failed", mis. soket keep-alive yang sudah ditutup Cloudinary
+    // setelah server lama menganggur) dicoba ulang hingga 3 kali. Respons error dari Cloudinary
     // (4xx/5xx) tidak diulang karena body yang sama akan ditolak lagi.
     let res;
-    try {
-      res = await fetchImpl(url, { method: 'POST', body });
-    } catch {
-      await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
-      res = await fetchImpl(url, { method: 'POST', body });
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        res = await fetchImpl(url, { method: 'POST', body });
+        break;
+      } catch (error) {
+        if (attempt >= MAX_UPLOAD_ATTEMPTS) {
+          const cause = error.cause?.code ?? error.cause?.message;
+          throw new Error(`${error.message}${cause ? ` (${cause})` : ''}`, { cause: error });
+        }
+        await new Promise((resolve) => setTimeout(resolve, retryDelayMs * attempt));
+      }
     }
     const result = await res.json().catch(() => ({}));
     if (!res.ok || typeof result.secure_url !== 'string') {
