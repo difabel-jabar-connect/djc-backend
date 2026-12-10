@@ -309,6 +309,44 @@ async function processTransferEvent({ event, now }) {
   }
 }
 
+/**
+ * Daftar id penyedia yang layak dicairkan terjadwal: punya rekening aktif dengan masa tunggu
+ * sudah lewat (`usable_from <= now`) dan saldo siap dicairkan >= `minimum` (saldo minus otomatis
+ * tidak masuk).
+ */
+async function listScheduledCandidates(now, minimum) {
+  const [rows] = await db.getPool().query(
+    `SELECT le.provider_id
+     FROM ledger_entries le
+     WHERE le.available_at <= ?
+       AND EXISTS (
+         SELECT 1
+         FROM provider_bank_accounts ba
+         WHERE ba.provider_id = le.provider_id
+           AND ba.status = 'active'
+           AND ba.usable_from <= ?
+       )
+     GROUP BY le.provider_id
+     HAVING SUM(le.amount) >= ?
+     ORDER BY le.provider_id`,
+    [now, now, Number(minimum)],
+  );
+  return rows.map((row) => row.provider_id);
+}
+
+/** Menandai pencairan `requested`/`processing` yang terlalu lama belum selesai (`flagged_at`). */
+async function flagStuck({ now, olderThan }) {
+  const [result] = await db.getPool().query(
+    `UPDATE payouts
+     SET flagged_at = ?
+     WHERE status IN ('requested', 'processing')
+       AND requested_at <= ?
+       AND flagged_at IS NULL`,
+    [now, olderThan],
+  );
+  return result.affectedRows;
+}
+
 module.exports = {
   createRequested,
   markProcessing,
@@ -316,4 +354,6 @@ module.exports = {
   list,
   findLatestFailed,
   processTransferEvent,
+  listScheduledCandidates,
+  flagStuck,
 };

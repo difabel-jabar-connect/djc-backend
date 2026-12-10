@@ -69,11 +69,6 @@ env.cloudinary = {
   apiSecret: process.env.CLOUDINARY_API_SECRET || '',
 };
 
-// Pengecekan auto-cancel booking `requested` > 24 jam. 0 = dimatikan.
-env.bookings = {
-  autoCancelIntervalMinutes: toInt(process.env.AUTO_CANCEL_INTERVAL_MINUTES, 5),
-};
-
 // Redis opsional: rate limit bersama antar-instance dan cache. Kosong = API tetap jalan
 // tanpa Redis (rate limit di memori, tanpa cache). Di Railway, isi dengan REDIS_URL dari plugin Redis.
 env.redis = {

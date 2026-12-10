@@ -1,7 +1,13 @@
 const crypto = require('node:crypto');
 const db = require('../config/db');
+const ledgerRepository = require('./ledgerRepository');
 
 const { randomUUID } = crypto;
+
+const EXPIRE_PAYMENT_REASON = 'Batas waktu pembayaran habis.';
+const AUTO_CONFIRM_REASON = 'Dikonfirmasi otomatis setelah batas konfirmasi.';
+const DAY_MS = 24 * 60 * 60 * 1000;
+const RETRYABLE_LOCK_ERRORS = new Set(['ER_LOCK_DEADLOCK', 'ER_LOCK_WAIT_TIMEOUT']);
 
 // Kolom booking beserta data layanan, provider, dan customer untuk serializer di route.
 // Kontak dan alamat dibaca di sini, tetapi hanya dikirim ke lawan transaksi saat status
@@ -281,51 +287,147 @@ async function transition(id, { to, changedBy, decide }) {
   return findById(id);
 }
 
+/** Daftar id booking pending_payment yang melewati payment_due_at (tanpa kunci). */
+async function listOverduePayments(now, limit = 100) {
+  const [rows] = await db.getPool().query(
+    `SELECT id FROM bookings
+     WHERE status = 'pending_payment' AND payment_due_at <= ?
+     ORDER BY payment_due_at
+     LIMIT ?`,
+    [now, Number(limit)],
+  );
+  return rows.map((row) => row.id);
+}
+
 /**
- * Membatalkan semua booking `requested` yang dibuat pada atau sebelum `createdBefore`
- * (DEC-TIMEOUT): status `cancelled`, `cancelled_by = system`, alasan diisi, dan satu baris
- * riwayat (changed_by NULL = sistem) per booking. Kandidat dibaca tanpa kunci, lalu tiap
- * booking dibatalkan di transaksinya sendiri dengan kunci PK + SKIP LOCKED (QA-02 R-13):
- * booking yang sedang diproses dilewati dan dicek lagi di putaran berikutnya, dan
- * satu kegagalan tidak membatalkan booking lain. Mengembalikan id booking yang dibatalkan.
+ * Mengkedaluwarsakan satu booking `pending_payment` yang melewati batas bayar. Pembacaan pertama
+ * di transaksi memakai `FOR UPDATE SKIP LOCKED` agar aman terhadap REPEATABLE READ dan persaingan.
  */
-async function cancelExpiredRequested({ createdBefore, reason }) {
-  const [candidates] = await db
-    .getPool()
-    .query(
-      `SELECT id FROM bookings WHERE status = 'requested' AND created_at <= ? ORDER BY created_at`,
-      [createdBefore],
-    );
-  const ids = [];
-  for (const { id } of candidates) {
-    try {
-      const cancelled = await inTransaction(async (connection) => {
-        const [rows] = await connection.query(
-          `SELECT id FROM bookings WHERE id = ? AND status = 'requested'
-           FOR UPDATE SKIP LOCKED`,
-          [id],
-        );
-        if (!rows.length) return false;
-        await connection.query(
-          `UPDATE bookings SET status = 'cancelled', cancelled_by = 'system', status_reason = ?
-           WHERE id = ?`,
-          [reason, id],
-        );
-        await insertHistory(connection, {
-          bookingId: id,
-          from: 'requested',
-          to: 'cancelled',
-          changedBy: null,
-          reason,
-        });
-        return true;
+async function expireOne(id, now) {
+  const nowDate = now instanceof Date ? now : new Date(now);
+  try {
+    return await inTransaction(async (connection) => {
+      const [rows] = await connection.query(
+        `SELECT id, status, payment_due_at
+         FROM bookings
+         WHERE id = ?
+         FOR UPDATE SKIP LOCKED`,
+        [id],
+      );
+      const row = rows[0];
+      if (
+        !row ||
+        row.status !== 'pending_payment' ||
+        !row.payment_due_at ||
+        new Date(row.payment_due_at).getTime() > nowDate.getTime()
+      ) {
+        return null;
+      }
+
+      await connection.query(
+        `UPDATE bookings SET status = 'expired', status_reason = ? WHERE id = ?`,
+        [EXPIRE_PAYMENT_REASON, id],
+      );
+      await insertHistory(connection, {
+        bookingId: id,
+        from: 'pending_payment',
+        to: 'expired',
+        changedBy: null,
+        reason: EXPIRE_PAYMENT_REASON,
       });
-      if (cancelled) ids.push(id);
-    } catch (error) {
-      if (error.code !== 'ER_LOCK_DEADLOCK' && error.code !== 'ER_LOCK_WAIT_TIMEOUT') throw error;
-    }
+
+      const [pendingPayments] = await connection.query(
+        `SELECT id, gateway_invoice_id
+         FROM payments
+         WHERE booking_id = ? AND status = 'pending'
+         FOR UPDATE`,
+        [id],
+      );
+      if (pendingPayments.length > 0) {
+        const paymentIds = pendingPayments.map((payment) => payment.id);
+        const placeholders = paymentIds.map(() => '?').join(', ');
+        await connection.query(
+          `UPDATE payments SET status = 'expired' WHERE id IN (${placeholders})`,
+          paymentIds,
+        );
+      }
+
+      return { invoiceIds: pendingPayments.map((payment) => payment.gateway_invoice_id) };
+    });
+  } catch (error) {
+    if (RETRYABLE_LOCK_ERRORS.has(error.code)) return null;
+    throw error;
   }
-  return ids;
+}
+
+/** Daftar id booking in_progress yang sudah ditandai selesai penyedia dan melewati confirm_due_at. */
+async function listDueConfirmations(now, limit = 100) {
+  const [rows] = await db.getPool().query(
+    `SELECT id FROM bookings
+     WHERE status = 'in_progress' AND provider_done_at IS NOT NULL AND confirm_due_at <= ?
+     ORDER BY confirm_due_at
+     LIMIT ?`,
+    [now, Number(limit)],
+  );
+  return rows.map((row) => row.id);
+}
+
+/**
+ * Mengonfirmasi otomatis satu booking `in_progress` yang melewati batas konfirmasi pelanggan,
+ * menandai `completed`, menulis riwayat sistem, dan mencatat 2 baris ledger pendapatan.
+ */
+async function autoConfirmOne(id, now, holdDays) {
+  const nowDate = now instanceof Date ? now : new Date(now);
+  try {
+    return await inTransaction(async (connection) => {
+      const [rows] = await connection.query(
+        `SELECT id, status, provider_id, price_total, commission_amount,
+                provider_done_at, confirm_due_at
+         FROM bookings
+         WHERE id = ?
+         FOR UPDATE SKIP LOCKED`,
+        [id],
+      );
+      const row = rows[0];
+      if (
+        !row ||
+        row.status !== 'in_progress' ||
+        !row.provider_done_at ||
+        !row.confirm_due_at ||
+        new Date(row.confirm_due_at).getTime() > nowDate.getTime()
+      ) {
+        return null;
+      }
+
+      await connection.query(
+        `UPDATE bookings
+         SET status = 'completed', completed_at = ?, final_total = price_total
+         WHERE id = ?`,
+        [nowDate, id],
+      );
+      await insertHistory(connection, {
+        bookingId: id,
+        from: 'in_progress',
+        to: 'completed',
+        changedBy: null,
+        reason: AUTO_CONFIRM_REASON,
+      });
+
+      const availableAt = new Date(nowDate.getTime() + Number(holdDays) * DAY_MS);
+      await ledgerRepository.insertCompletion(connection, {
+        providerId: row.provider_id,
+        bookingId: row.id,
+        priceTotal: Number(row.price_total),
+        commissionAmount: Number(row.commission_amount),
+        availableAt,
+      });
+
+      return { id: row.id };
+    });
+  } catch (error) {
+    if (RETRYABLE_LOCK_ERRORS.has(error.code)) return null;
+    throw error;
+  }
 }
 
 module.exports = {
@@ -336,5 +438,8 @@ module.exports = {
   findById,
   list,
   transition,
-  cancelExpiredRequested,
+  listOverduePayments,
+  expireOne,
+  listDueConfirmations,
+  autoConfirmOne,
 };

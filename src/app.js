@@ -26,6 +26,7 @@ const { createCache } = require('./services/cache');
 const { createGoogleOAuth } = require('./services/googleOAuth');
 const { createChatHub } = require('./services/chat');
 const { createClock } = require('./services/clock');
+const { createJobs } = require('./services/jobs');
 const { createPayoutService } = require('./services/payouts');
 const { createBankAccountService } = require('./services/bankAccounts');
 const { createRateLimitStore } = require('./services/rateLimitStore');
@@ -70,6 +71,7 @@ function createApp({
   payouts = payoutRepository,
   bankAccounts = bankAccountRepository,
   payoutService = createPayoutService({ payouts, earnings, bankAccounts, gateway, now }),
+  jobs = createJobs({ bookings, payouts, payoutService, gateway, now }),
   bankAccountService = createBankAccountService({ bankAccounts, users, mailer, now }),
   loginLimit,
   registerLimit,
@@ -83,6 +85,8 @@ function createApp({
   const app = express();
 
   app.locals.tokenBlacklist = tokenBlacklist;
+  app.locals.jobs = jobs;
+  app.locals.clock = clock;
   app.disable('x-powered-by');
   // Di Railway, API berada di belakang satu proxy; dibutuhkan agar IP klien (rate limit) benar.
   app.set('trust proxy', env.isProduction ? 1 : false);
@@ -158,6 +162,7 @@ function createApp({
       payouts,
       bankAccounts,
       payoutService,
+      jobs,
       bankAccountService,
       reviews,
       admin,

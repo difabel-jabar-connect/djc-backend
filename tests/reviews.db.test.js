@@ -1,7 +1,6 @@
-// Tes ulasan, hitung ulang rating, dan auto-cancel dengan MySQL sungguhan. Hanya jalan jika
-// DB_TEST=1. Semua data uji (user, provider, layanan, booking, riwayat, review) memakai id
-// acak dan dihapus lagi. Auto-cancel hanya menyentuh booking uji yang dibuat bertanggal
-// tahun 2000, sehingga booking lain (termasuk data demo) tidak ikut dibatalkan.
+// Tes ulasan, hitung ulang rating, serta expireOne & autoConfirmOne dengan MySQL sungguhan.
+// Hanya jalan jika DB_TEST=1. Semua data uji (user, provider, layanan, booking, payments,
+// ledger, riwayat, review) memakai id acak dan dihapus lagi di t.after.
 process.env.NODE_ENV = 'test';
 
 const test = require('node:test');
@@ -11,14 +10,13 @@ const request = require('supertest');
 const { createTestCategory, deleteTestCategory } = require('./helpers/testCategory');
 
 test(
-  'ulasan, rating provider, dan auto-cancel ke database',
+  'ulasan, rating provider, expireOne, dan autoConfirmOne ke database',
   { skip: process.env.DB_TEST !== '1' },
   async (t) => {
     const knex = require('knex')(require('../knexfile'));
     const db = require('../src/config/db');
     const createApp = require('../src/app');
     const bookingRepository = require('../src/repositories/bookingRepository');
-    const { REASON } = require('../src/services/autoCancel');
     const { signToken } = require('../src/utils/token');
 
     const suffix = randomUUID().slice(0, 8);
@@ -31,9 +29,13 @@ test(
 
     t.after(async () => {
       const bookingIds = await knex('bookings').where({ provider_id: ids.provider }).pluck('id');
-      await knex('reviews').whereIn('booking_id', bookingIds).del();
-      await knex('booking_status_history').whereIn('booking_id', bookingIds).del();
-      await knex('bookings').whereIn('id', bookingIds).del();
+      if (bookingIds.length) {
+        await knex('ledger_entries').whereIn('booking_id', bookingIds).del();
+        await knex('payments').whereIn('booking_id', bookingIds).del();
+        await knex('reviews').whereIn('booking_id', bookingIds).del();
+        await knex('booking_status_history').whereIn('booking_id', bookingIds).del();
+        await knex('bookings').whereIn('id', bookingIds).del();
+      }
       await knex('services').where({ id: ids.service }).del();
       await knex('provider_profiles').where({ id: ids.provider }).del();
       await knex('users').whereIn('id', [ids.customer, ids.providerUser]).del();
@@ -92,16 +94,16 @@ test(
       unit_price_snapshot: 50000,
       quantity: 1,
       estimated_total: 50000,
+      price_total: 50000,
+      commission_amount: 5000,
       status,
       ...(status === 'completed' ? { final_total: 50000 } : {}),
       ...extra,
     });
     const done1 = booking('completed');
     const done2 = booking('completed');
-    const accepted = booking('accepted');
-    const old = booking('requested', { created_at: '2000-01-01 00:00:00.000000' });
-    const fresh = booking('requested');
-    await knex('bookings').insert([done1, done2, accepted, old, fresh]);
+    const paid = booking('paid');
+    await knex('bookings').insert([done1, done2, paid]);
 
     const app = createApp();
     const auth = `Bearer ${signToken({ id: ids.customer, role: 'customer' }).token}`;
@@ -120,7 +122,7 @@ test(
 
     const duplicate = await post(done1.id, { rating: 1 });
     assert.equal(duplicate.status, 409);
-    assert.equal((await post(accepted.id, { rating: 4 })).status, 409);
+    assert.equal((await post(paid.id, { rating: 4 })).status, 409);
     assert.equal(
       await knex('reviews')
         .where({ provider_id: ids.provider })
@@ -189,45 +191,137 @@ test(
     assert.equal(profile.rating_count, 8);
     assert.equal(Number(profile.rating_avg), 3.9);
 
-    // Auto-cancel hanya untuk booking requested yang dibuat sebelum batas waktu.
-    const cancelled = await bookingRepository.cancelExpiredRequested({
-      createdBefore: new Date('2000-01-02T00:00:00Z'),
-      reason: REASON,
+    // expireOne dan autoConfirmOne: hanya memproses booking yang melewati batas waktu.
+    const checkNow = new Date('2026-11-02T03:00:00.000Z');
+    const overduePay = booking('pending_payment', {
+      payment_due_at: new Date('2026-11-02T02:00:00.000Z'),
     });
-    assert.deepEqual(cancelled, [old.id]);
-    const oldRow = await knex('bookings').where({ id: old.id }).first();
-    assert.equal(oldRow.status, 'cancelled');
-    assert.equal(oldRow.cancelled_by, 'system');
-    assert.equal(oldRow.status_reason, REASON);
-    const history = await knex('booking_status_history').where({ booking_id: old.id }).first();
-    assert.equal(history.from_status, 'requested');
-    assert.equal(history.to_status, 'cancelled');
-    assert.equal(history.changed_by, null);
-    assert.equal((await knex('bookings').where({ id: fresh.id }).first()).status, 'requested');
+    const freshPay = booking('pending_payment', {
+      payment_due_at: new Date('2026-11-02T04:00:00.000Z'),
+    });
+    const dueConfirm = booking('in_progress', {
+      provider_done_at: new Date('2026-11-01T02:00:00.000Z'),
+      confirm_due_at: new Date('2026-11-02T02:00:00.000Z'),
+    });
+    const freshConfirm = booking('in_progress', {
+      provider_done_at: new Date('2026-11-01T05:00:00.000Z'),
+      confirm_due_at: new Date('2026-11-02T05:00:00.000Z'),
+    });
+    await knex('bookings').insert([overduePay, freshPay, dueConfirm, freshConfirm]);
+
+    const pendingInvoiceId = `inv_uji_${suffix}`;
+    await knex('payments').insert({
+      id: randomUUID(),
+      booking_id: overduePay.id,
+      gateway: 'mock',
+      gateway_invoice_id: pendingInvoiceId,
+      amount: 50000,
+      status: 'pending',
+      pay_url: `http://localhost:5000/mock-gateway/pay/${pendingInvoiceId}`,
+      expires_at: new Date('2026-11-02T02:00:00.000Z'),
+    });
+
+    const overdueIds = await bookingRepository.listOverduePayments(checkNow);
+    assert.ok(overdueIds.includes(overduePay.id));
+    assert.ok(!overdueIds.includes(freshPay.id));
+
+    assert.equal(await bookingRepository.expireOne(freshPay.id, checkNow), null);
+    assert.equal(
+      (await knex('bookings').where({ id: freshPay.id }).first()).status,
+      'pending_payment',
+    );
+
+    const expiredResult = await bookingRepository.expireOne(overduePay.id, checkNow);
+    assert.deepEqual(expiredResult, { invoiceIds: [pendingInvoiceId] });
+    const expiredRow = await knex('bookings').where({ id: overduePay.id }).first();
+    assert.equal(expiredRow.status, 'expired');
+    assert.equal(expiredRow.status_reason, 'Batas waktu pembayaran habis.');
+    const expireHistory = await knex('booking_status_history')
+      .where({ booking_id: overduePay.id })
+      .first();
+    assert.equal(expireHistory.from_status, 'pending_payment');
+    assert.equal(expireHistory.to_status, 'expired');
+    assert.equal(expireHistory.changed_by, null);
+    assert.equal(expireHistory.reason, 'Batas waktu pembayaran habis.');
+    const expiredPayment = await knex('payments')
+      .where({ gateway_invoice_id: pendingInvoiceId })
+      .first();
+    assert.equal(expiredPayment.status, 'expired');
+    assert.equal(await bookingRepository.expireOne(overduePay.id, checkNow), null);
 
     const asCustomer = await request(app)
-      .get(`/api/v1/bookings/${old.id}`)
+      .get(`/api/v1/bookings/${overduePay.id}`)
       .set('Authorization', auth);
     assert.equal(asCustomer.body.data.history.at(-1).changed_by_role, 'system');
 
-    // R-13: booking yang sedang dikunci transaksi lain (mis. provider menerima) dilewati
-    // tanpa membatalkan booking kedaluwarsa lainnya, lalu diproses di putaran berikutnya.
-    const busy = booking('requested', { created_at: '2000-01-01 00:00:00.000000' });
-    const idle = booking('requested', { created_at: '2000-01-01 00:00:00.000000' });
-    await knex('bookings').insert([busy, idle]);
+    const dueConfirmIds = await bookingRepository.listDueConfirmations(checkNow);
+    assert.ok(dueConfirmIds.includes(dueConfirm.id));
+    assert.ok(!dueConfirmIds.includes(freshConfirm.id));
+
+    assert.equal(await bookingRepository.autoConfirmOne(freshConfirm.id, checkNow, 3), null);
+    assert.equal(
+      (await knex('bookings').where({ id: freshConfirm.id }).first()).status,
+      'in_progress',
+    );
+    assert.equal((await knex('ledger_entries').where({ booking_id: freshConfirm.id })).length, 0);
+
+    const confirmedResult = await bookingRepository.autoConfirmOne(dueConfirm.id, checkNow, 3);
+    assert.deepEqual(confirmedResult, { id: dueConfirm.id });
+    const confirmedRow = await knex('bookings').where({ id: dueConfirm.id }).first();
+    assert.equal(confirmedRow.status, 'completed');
+    assert.equal(Number(confirmedRow.final_total), 50000);
+    assert.equal(new Date(confirmedRow.completed_at).getTime(), checkNow.getTime());
+    const confirmHistory = await knex('booking_status_history')
+      .where({ booking_id: dueConfirm.id })
+      .first();
+    assert.equal(confirmHistory.from_status, 'in_progress');
+    assert.equal(confirmHistory.to_status, 'completed');
+    assert.equal(confirmHistory.changed_by, null);
+    assert.equal(confirmHistory.reason, 'Dikonfirmasi otomatis setelah batas konfirmasi.');
+
+    const ledgerRows = await knex('ledger_entries').where({ booking_id: dueConfirm.id });
+    assert.equal(ledgerRows.length, 2);
+    const earningRow = ledgerRows.find((entry) => entry.type === 'earning');
+    const commissionRow = ledgerRows.find((entry) => entry.type === 'commission');
+    assert.equal(Number(earningRow.amount), 50000);
+    assert.equal(Number(commissionRow.amount), -5000);
+    const expectedAvailableMs = checkNow.getTime() + 3 * 24 * 60 * 60 * 1000;
+    for (const entry of ledgerRows) {
+      assert.equal(new Date(entry.available_at).getTime(), expectedAvailableMs);
+    }
+    assert.equal(await bookingRepository.autoConfirmOne(dueConfirm.id, checkNow, 3), null);
+
+    // Baris yang sedang dikunci transaksi lain (FOR UPDATE) dilewati (null), lalu diproses
+    // pada putaran berikutnya setelah kunci dilepas.
+    const busyExpire = booking('pending_payment', {
+      payment_due_at: new Date('2026-11-02T01:00:00.000Z'),
+    });
+    const busyConfirm = booking('in_progress', {
+      provider_done_at: new Date('2026-11-01T01:00:00.000Z'),
+      confirm_due_at: new Date('2026-11-02T01:00:00.000Z'),
+    });
+    await knex('bookings').insert([busyExpire, busyConfirm]);
     const trx = await knex.transaction();
-    await trx('bookings').where({ id: busy.id }).forUpdate().first();
-    const firstRound = await bookingRepository.cancelExpiredRequested({
-      createdBefore: new Date('2000-01-02T00:00:00Z'),
-      reason: REASON,
+    try {
+      await trx('bookings').whereIn('id', [busyExpire.id, busyConfirm.id]).forUpdate();
+      assert.equal(
+        await bookingRepository.expireOne(busyExpire.id, checkNow),
+        null,
+        'booking pending_payment terkunci dilewati',
+      );
+      assert.equal(
+        await bookingRepository.autoConfirmOne(busyConfirm.id, checkNow, 3),
+        null,
+        'booking in_progress terkunci dilewati',
+      );
+    } finally {
+      await trx.rollback();
+    }
+    assert.deepEqual(await bookingRepository.expireOne(busyExpire.id, checkNow), {
+      invoiceIds: [],
     });
-    await trx.rollback();
-    assert.ok(firstRound.includes(idle.id));
-    assert.ok(!firstRound.includes(busy.id), 'booking terkunci dilewati');
-    const secondRound = await bookingRepository.cancelExpiredRequested({
-      createdBefore: new Date('2000-01-02T00:00:00Z'),
-      reason: REASON,
+    assert.deepEqual(await bookingRepository.autoConfirmOne(busyConfirm.id, checkNow, 3), {
+      id: busyConfirm.id,
     });
-    assert.ok(secondRound.includes(busy.id));
   },
 );

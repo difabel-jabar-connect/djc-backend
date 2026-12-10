@@ -1,4 +1,4 @@
-// Tes ulasan (R1) dan auto-cancel 24 jam tanpa MySQL: repository diganti versi in-memory.
+// Tes ulasan (R1) tanpa MySQL: repository diganti versi in-memory.
 process.env.NODE_ENV = 'test';
 
 const test = require('node:test');
@@ -6,7 +6,6 @@ const assert = require('node:assert/strict');
 const { randomUUID } = require('node:crypto');
 const request = require('supertest');
 const createApp = require('../src/app');
-const { createAutoCancel, REASON, TIMEOUT_MS } = require('../src/services/autoCancel');
 const { signToken } = require('../src/utils/token');
 
 const customer = { id: randomUUID(), role: 'customer', status: 'active' };
@@ -154,68 +153,4 @@ test('can_review hanya true untuk customer pemilik, status completed, belum diul
   assert.equal(await canReview(customer, reviewed), false);
   assert.equal(await canReview(customer, accepted), false);
   assert.equal(await canReview(providerUser, completed), false);
-});
-
-test('auto-cancel: batas 24 jam dihitung dari jam sekarang dan alasan sistem dikirim', async () => {
-  const now = new Date('2026-11-02T03:00:00Z');
-  const calls = [];
-  const autoCancel = createAutoCancel({
-    now: () => now,
-    logger: { info() {}, error() {} },
-    bookings: {
-      async cancelExpiredRequested(args) {
-        calls.push(args);
-        return ['b1', 'b2'];
-      },
-    },
-  });
-
-  assert.deepEqual(await autoCancel.runOnce(), ['b1', 'b2']);
-  assert.equal(TIMEOUT_MS, 24 * 60 * 60 * 1000);
-  assert.equal(calls[0].createdBefore.toISOString(), '2026-11-01T03:00:00.000Z');
-  assert.equal(
-    calls[0].reason,
-    'Batas waktu konfirmasi 24 jam terlampaui (dibatalkan otomatis oleh sistem)',
-  );
-  assert.equal(REASON, calls[0].reason);
-});
-
-test('auto-cancel: putaran yang sedang berjalan tidak tumpang tindih, error tidak menghentikan interval', async () => {
-  let release;
-  let count = 0;
-  const errors = [];
-  const autoCancel = createAutoCancel({
-    logger: { info() {}, error: (message) => errors.push(message) },
-    bookings: {
-      cancelExpiredRequested() {
-        count += 1;
-        return new Promise((resolve) => {
-          release = resolve;
-        });
-      },
-    },
-  });
-
-  const first = autoCancel.runOnce();
-  assert.deepEqual(
-    await autoCancel.runOnce(),
-    [],
-    'putaran kedua dilewati selama yang pertama berjalan',
-  );
-  release([]);
-  await first;
-  assert.equal(count, 1);
-
-  const failing = createAutoCancel({
-    logger: { info() {}, error: (message) => errors.push(message) },
-    bookings: {
-      async cancelExpiredRequested() {
-        throw new Error('database mati');
-      },
-    },
-  });
-  failing.start(60_000);
-  await new Promise((resolve) => setImmediate(resolve));
-  failing.stop();
-  assert.match(errors[0], /database mati/);
 });
