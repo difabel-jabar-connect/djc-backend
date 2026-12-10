@@ -32,7 +32,7 @@ const inboxSchema = z.object({
 function toInboxItem(row, viewer) {
   const isCustomer = viewer === 'customer';
   // Nama lengkap customer untuk provider mengikuti aturan BE-07 (lihat contactAccess).
-  const fullCustomerName = ['accepted', 'in_progress'].includes(row.status) || row.was_accepted;
+  const fullCustomerName = ['paid', 'in_progress'].includes(row.status) || row.was_paid;
   return {
     booking: {
       id: row.booking_id,

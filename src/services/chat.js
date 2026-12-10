@@ -6,14 +6,15 @@ const { ApiError } = require('../utils/response');
 //
 // - Membaca: customer pemilik booking, provider penerima booking, atau admin.
 // - Mengirim dan menandai dibaca: hanya customer/provider booking itu, akun aktif.
-// - Kirim pesan hanya saat booking masih berjalan. Status di issue memakai nama
-//   pending/confirmed; di skema kita itu requested/accepted (+ in_progress).
-//   Selesai, ditolak, atau dibatalkan → read-only (400).
+// - Percakapan dibuka setelah pesanan dibayar (`paid`, `in_progress`).
+//   Sebelum dibayar (`pending_payment`) maupun setelah selesai, kedaluwarsa, dibatalkan,
+//   atau dananya dikembalikan → read-only (400).
 
-const OPEN_STATUSES = ['requested', 'accepted', 'in_progress'];
-// Jenis disabilitas mitra termasuk data pribadi spesifik (UU PDP). Pelanggan baru melihatnya
-// setelah pesanan diterima (QA-02 R-12); mitra sendiri dan admin selalu melihatnya.
-const DISABILITY_VISIBLE_STATUSES = ['accepted', 'in_progress', 'completed'];
+const OPEN_STATUSES = ['paid', 'in_progress'];
+// Jenis disabilitas mitra termasuk data pribadi spesifik (UU PDP). Catatan disabilitas
+// terlihat oleh pelanggan setelah pesanan dibayar (`paid`, `in_progress`, `completed`);
+// mitra sendiri dan admin selalu melihatnya.
+const DISABILITY_VISIBLE_STATUSES = ['paid', 'in_progress', 'completed'];
 
 /** Jenis disabilitas mitra yang boleh dikirim ke `viewer` untuk booking berstatus `status`. */
 function visibleDisability(disabilityType, status, viewer) {

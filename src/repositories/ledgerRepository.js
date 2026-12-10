@@ -35,4 +35,26 @@ async function insertCompletion(
   ]);
 }
 
-module.exports = { insertCompletion };
+/**
+ * Mencatat potongan pendapatan (`refund_clawback`) saat admin me-refund pesanan yang sudah
+ * selesai. Ledger bersifat append-only (tidak ada UPDATE/DELETE).
+ */
+async function insertClawback(connection, { providerId, bookingId, amount, availableAt }) {
+  await connection.query(
+    `INSERT INTO ledger_entries
+      (id, provider_id, booking_id, type, amount, available_at, dedupe_key, note)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      randomUUID(),
+      providerId,
+      bookingId,
+      'refund_clawback',
+      -Math.abs(Number(amount)),
+      availableAt,
+      `${bookingId}:clawback`,
+      'Potongan refund sengketa',
+    ],
+  );
+}
+
+module.exports = { insertCompletion, insertClawback };

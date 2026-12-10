@@ -46,7 +46,135 @@ const provider = {
   full_name: 'Deni',
   email: 'deni@djc.test',
 };
+const NOW = new Date('2026-11-27T06:00:00.000Z');
 const bearer = (user) => `Bearer ${signToken(user).token}`;
+
+function fakeBookings(providerProfileId) {
+  const rows = new Map();
+  const add = (overrides) => {
+    const id = overrides.id ?? randomUUID();
+    const row = {
+      id,
+      code: overrides.code ?? `DJC-${rows.size + 1}`,
+      status: 'completed',
+      customer_id: customer.id,
+      provider_id: providerProfileId,
+      provider_user_id: provider.id,
+      price_total: 150000,
+      commission_amount: 15000,
+      cancelled_by: null,
+      status_reason: null,
+      refunded_at: null,
+      history: [],
+      ...overrides,
+    };
+    rows.set(id, row);
+    return row;
+  };
+  return {
+    rows,
+    add,
+    async findById(id) {
+      const row = rows.get(id);
+      return row ? { ...row, history: [...row.history] } : null;
+    },
+    async transition(id, { to, changedBy, decide }) {
+      const row = rows.get(id);
+      const snapshot = { ...row, history: [...row.history] };
+      const {
+        changes = {},
+        reason = null,
+        effects,
+      } = await decide({ ...row }, { connection: null });
+      Object.assign(row, changes, { status: to });
+      if (to !== snapshot.status) {
+        row.history.push({
+          from_status: snapshot.status,
+          to_status: to,
+          changed_by: changedBy,
+          reason,
+        });
+      }
+      if (effects) {
+        try {
+          await effects(null, { ...snapshot });
+        } catch (error) {
+          rows.set(id, snapshot);
+          throw error;
+        }
+      }
+      return { ...row, history: [...row.history] };
+    },
+  };
+}
+
+function fakePayments() {
+  const rows = [];
+  return {
+    rows,
+    add(payment) {
+      const row = {
+        id: randomUUID(),
+        gateway: 'mock',
+        paid_at: null,
+        refunded_at: null,
+        ...payment,
+      };
+      rows.push(row);
+      return row;
+    },
+    async listPendingForUpdate(_conn, bookingId) {
+      return rows
+        .filter((row) => row.booking_id === bookingId && row.status === 'pending')
+        .map((row) => ({ ...row }));
+    },
+    async findSucceededForUpdate(_conn, bookingId) {
+      for (let i = rows.length - 1; i >= 0; i -= 1) {
+        const row = rows[i];
+        if (row.booking_id === bookingId && row.status === 'succeeded') {
+          return { ...row };
+        }
+      }
+      return null;
+    },
+    async setStatus(_conn, paymentId, { from, to, at }) {
+      const row = rows.find((item) => item.id === paymentId && item.status === from);
+      if (!row) return false;
+      row.status = to;
+      if (to === 'succeeded') row.paid_at = at;
+      if (to === 'refunded') row.refunded_at = at;
+      return true;
+    },
+  };
+}
+
+function fakeLedger() {
+  const clawbacks = [];
+  return {
+    clawbacks,
+    async insertClawback(_conn, entry) {
+      clawbacks.push(entry);
+    },
+  };
+}
+
+function fakeGateway() {
+  const calls = { expireInvoice: [], refund: [] };
+  const gw = {
+    calls,
+    failRefund: false,
+    async expireInvoice(invoiceId) {
+      calls.expireInvoice.push(invoiceId);
+      return true;
+    },
+    async refund(args) {
+      if (gw.failRefund) throw new Error('Gateway refund gagal');
+      calls.refund.push(args);
+      return { refundId: `rf_${calls.refund.length}` };
+    },
+  };
+  return gw;
+}
 
 function fakeAdmin() {
   const userRows = new Map(
@@ -113,7 +241,7 @@ function fakeAdmin() {
             { verification_status: 'pending', total: 2 },
           ],
           bookings: [
-            { status: 'requested', total: 2 },
+            { status: 'pending_payment', total: 2 },
             { status: 'completed', total: 3 },
           ],
           reviews: { total: 4, hidden: '1', average: '4.3' },
@@ -197,6 +325,13 @@ function fakeAdmin() {
               pricing_type_snapshot: 'starting_from',
               estimated_total: '75000.00',
               final_total: '150000.00',
+              price_total: 150000,
+              commission_amount: 15000,
+              payment_due_at: '2026-11-26T05:30:00.000Z',
+              paid_at: '2026-11-26T05:10:00.000Z',
+              provider_done_at: '2026-11-27T04:00:00.000Z',
+              completed_at: '2026-11-27T05:00:00.000Z',
+              refunded_at: null,
               cancelled_by: null,
               status_reason: null,
               created_at: '2026-11-26T05:00:00.000Z',
@@ -270,14 +405,34 @@ function fakeAdmin() {
         actions.push({ action: hidden ? 'hide_review' : 'unhide_review', adminId, reason });
         return { ...reviews.get(target.id) };
       },
-      async setUserStatus({ adminId, user, status, reason }) {
+      async recordAction(_conn, entry) {
+        actions.push(entry);
+      },
+      async setUserStatus({ adminId, user, status, reason, now, settleBooking }) {
         userRows.get(user.id).status = status;
+        let affected = 0;
+        if (status === 'suspended' && this.activeBookings) {
+          const active = this.activeBookings.filter(
+            (b) =>
+              ['pending_payment', 'paid', 'in_progress'].includes(b.status) &&
+              (b.customer_id === user.id || b.provider_user_id === user.id),
+          );
+          for (const row of active) {
+            const from = row.status;
+            const to = from === 'pending_payment' ? 'cancelled' : 'refunded';
+            row.status = to;
+            row.cancelled_by = 'admin';
+            if (to === 'refunded') row.refunded_at = now;
+            await settleBooking?.(null, { id: row.id, from, to });
+          }
+          affected = active.length;
+        }
         actions.push({
           action: status === 'suspended' ? 'suspend_user' : 'activate_user',
           adminId,
           reason,
         });
-        return status === 'suspended' ? 2 : 0;
+        return affected;
       },
     },
   };
@@ -285,7 +440,51 @@ function fakeAdmin() {
 
 function setup() {
   const { users, repo } = fakeAdmin();
-  return { app: createApp({ users, admin: repo }), repo };
+  const bookings = fakeBookings(repo.complete.id);
+  const payments = fakePayments();
+  const ledger = fakeLedger();
+  const gateway = fakeGateway();
+
+  const pendingBooking = bookings.add({
+    status: 'pending_payment',
+    price_total: 50000,
+    commission_amount: 5000,
+  });
+  payments.add({
+    booking_id: pendingBooking.id,
+    gateway_invoice_id: 'inv_pending_1',
+    amount: 50000,
+    status: 'pending',
+  });
+  const paidBooking = bookings.add({
+    status: 'paid',
+    price_total: 50000,
+    commission_amount: 5000,
+  });
+  payments.add({
+    booking_id: paidBooking.id,
+    gateway_invoice_id: 'inv_paid_1',
+    amount: 50000,
+    status: 'succeeded',
+  });
+  repo.activeBookings = [pendingBooking, paidBooking];
+
+  return {
+    app: createApp({
+      users,
+      admin: repo,
+      bookings,
+      payments,
+      ledger,
+      gateway,
+      now: () => NOW,
+    }),
+    repo,
+    bookings,
+    payments,
+    ledger,
+    gateway,
+  };
 }
 
 test('endpoint admin: 401 tanpa token, 403 untuk customer/provider, 403 admin suspended saat menulis', async () => {
@@ -318,12 +517,13 @@ test('GET /admin/dashboard merangkum user, provider, booking, dan ulasan', async
     providers: { pending: 2, verified: 4, rejected: 0 },
     bookings: {
       total: 5,
-      requested: 2,
-      accepted: 0,
+      pending_payment: 2,
+      paid: 0,
       in_progress: 0,
       completed: 3,
-      rejected: 0,
+      expired: 0,
       cancelled: 0,
+      refunded: 0,
     },
     reviews: { total: 4, hidden: 1, average_rating: 4.3 },
   });
@@ -473,7 +673,7 @@ test('moderasi ulasan: sembunyikan wajib alasan, tampilkan lagi, status sama 409
 });
 
 test('suspend: wajib alasan, tidak bisa diri sendiri atau admin lain, booking aktif ikut dibatalkan', async () => {
-  const { app, repo } = setup();
+  const { app, repo, payments, gateway } = setup();
   const put = (user, path, body) =>
     request(app)
       .put(`/api/v1/admin/users/${user.id}/${path}`)
@@ -493,6 +693,10 @@ test('suspend: wajib alasan, tidak bisa diri sendiri atau admin lain, booking ak
   assert.equal(suspended.status, 200);
   assert.equal(suspended.body.data.user.status, 'suspended');
   assert.equal(suspended.body.data.cancelled_bookings, 2);
+  assert.deepEqual(gateway.calls.expireInvoice, ['inv_pending_1']);
+  assert.deepEqual(gateway.calls.refund, [{ invoiceId: 'inv_paid_1', amount: 50000 }]);
+  assert.equal(payments.rows[0].status, 'expired');
+  assert.equal(payments.rows[1].status, 'refunded');
   assert.equal(
     (await put(provider, 'suspend', { reason: 'Melanggar ketentuan layanan.' })).status,
     409,
@@ -607,7 +811,7 @@ test('GET /admin/bookings: semua pesanan lintas akun tanpa kontak, filter status
 
   const res = await request(app)
     .get(
-      '/api/v1/admin/bookings?status=completed,cancelled&q=DJC&date_from=2026-11-01&date_to=2026-11-30&limit=20',
+      '/api/v1/admin/bookings?status=paid,completed,refunded&q=DJC&date_from=2026-11-01&date_to=2026-11-30&limit=20',
     )
     .set('Authorization', bearer(admin));
 
@@ -615,7 +819,7 @@ test('GET /admin/bookings: semua pesanan lintas akun tanpa kontak, filter status
   assert.deepEqual(repo.listCalls[0], [
     'bookings',
     {
-      statuses: ['completed', 'cancelled'],
+      statuses: ['paid', 'completed', 'refunded'],
       q: 'DJC',
       dateFrom: '2026-11-01',
       dateTo: '2026-11-30',
@@ -630,6 +834,14 @@ test('GET /admin/bookings: semua pesanan lintas akun tanpa kontak, filter status
   assert.equal(item.start_time, '10:00');
   assert.equal(item.estimated_total, 75000);
   assert.equal(item.final_total, 150000);
+  assert.deepEqual(item.price, { total: 150000, commission: 15000, net: 135000 });
+  assert.deepEqual(item.payment, {
+    due_at: '2026-11-26T05:30:00.000Z',
+    paid_at: '2026-11-26T05:10:00.000Z',
+    refunded_at: null,
+  });
+  assert.equal(item.provider_done_at, '2026-11-27T04:00:00.000Z');
+  assert.equal(item.completed_at, '2026-11-27T05:00:00.000Z');
   assert.deepEqual(item.category, { id: 'c1', name: 'Servis Elektronik' });
   assert.deepEqual(item.customer, { id: customer.id, name: 'Budi' });
   assert.doesNotMatch(
@@ -640,6 +852,7 @@ test('GET /admin/bookings: semua pesanan lintas akun tanpa kontak, filter status
 
   for (const query of [
     'status=aktif',
+    'status=requested',
     'date_from=27-11-2026',
     'date_from=2026-12-01&date_to=2026-11-01',
     'limit=51',
@@ -712,4 +925,140 @@ test('GET /admin/audit: jejak aksi admin terbaru dulu, filter aksi dan target', 
     .get('/api/v1/admin/audit')
     .set('Authorization', bearer(provider));
   assert.equal(forbidden.status, 403);
+});
+
+test('POST /admin/bookings/:id/refund: pesanan completed di-refund, pendapatan dipotong, aksi tercatat', async () => {
+  const { app, repo, bookings, payments, ledger, gateway } = setup();
+  const completed = bookings.add({
+    status: 'completed',
+    price_total: 150000,
+    commission_amount: 15000,
+  });
+  const payment = payments.add({
+    booking_id: completed.id,
+    gateway_invoice_id: 'inv_done_1',
+    amount: 150000,
+    status: 'succeeded',
+  });
+
+  const res = await request(app)
+    .post(`/api/v1/admin/bookings/${completed.id}/refund`)
+    .set('Authorization', bearer(admin))
+    .send({ reason: 'Sengketa layanan terbukti merugikan pelanggan.' });
+
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  assert.deepEqual(res.body.data, {
+    id: completed.id,
+    code: completed.code,
+    status: 'refunded',
+    refunded_at: NOW.toISOString(),
+    clawback: 135000,
+  });
+  assert.deepEqual(gateway.calls.refund, [{ invoiceId: 'inv_done_1', amount: 150000 }]);
+  assert.equal(payment.status, 'refunded');
+  assert.equal(ledger.clawbacks.length, 1);
+  assert.deepEqual(ledger.clawbacks[0], {
+    providerId: repo.complete.id,
+    bookingId: completed.id,
+    amount: 135000,
+    availableAt: NOW,
+  });
+  assert.deepEqual(repo.actions.at(-1), {
+    adminId: admin.id,
+    action: 'refund_booking',
+    targetType: 'booking',
+    targetId: completed.id,
+    note: 'Sengketa layanan terbukti merugikan pelanggan.',
+  });
+});
+
+test('POST /admin/bookings/:id/refund: alasan wajib, status selain completed 409, id asing 404, non-admin 403, refund gateway gagal 502', async () => {
+  const { app, repo, bookings, payments, ledger, gateway } = setup();
+  const completed = bookings.add({
+    status: 'completed',
+    price_total: 150000,
+    commission_amount: 15000,
+  });
+  const payment = payments.add({
+    booking_id: completed.id,
+    gateway_invoice_id: 'inv_done_2',
+    amount: 150000,
+    status: 'succeeded',
+  });
+  const notCompleted = bookings.add({
+    status: 'paid',
+    price_total: 150000,
+    commission_amount: 15000,
+  });
+  const noPayment = bookings.add({
+    status: 'completed',
+    price_total: 150000,
+    commission_amount: 15000,
+  });
+  const validReason = { reason: 'Alasan refund sengketa yang cukup panjang.' };
+
+  // Alasan wajib minimal 10 karakter → 400.
+  assert.equal(
+    (
+      await request(app)
+        .post(`/api/v1/admin/bookings/${completed.id}/refund`)
+        .set('Authorization', bearer(admin))
+        .send({})
+    ).status,
+    400,
+  );
+  const shortReason = await request(app)
+    .post(`/api/v1/admin/bookings/${completed.id}/refund`)
+    .set('Authorization', bearer(admin))
+    .send({ reason: 'Singkat' });
+  assert.equal(shortReason.status, 400);
+  assert.equal(shortReason.body.error.details[0].message, 'Alasan minimal 10 karakter.');
+
+  // Status selain completed → 409 INVALID_TRANSITION.
+  const wrongStatus = await request(app)
+    .post(`/api/v1/admin/bookings/${notCompleted.id}/refund`)
+    .set('Authorization', bearer(admin))
+    .send(validReason);
+  assert.equal(wrongStatus.status, 409);
+  assert.equal(wrongStatus.body.error.code, 'INVALID_TRANSITION');
+
+  // Tanpa pembayaran succeeded → 409 PAYMENT_NOT_FOUND.
+  const missingPay = await request(app)
+    .post(`/api/v1/admin/bookings/${noPayment.id}/refund`)
+    .set('Authorization', bearer(admin))
+    .send(validReason);
+  assert.equal(missingPay.status, 409);
+  assert.equal(missingPay.body.error.code, 'PAYMENT_NOT_FOUND');
+
+  // ID tidak ditemukan / bukan UUID → 404 NOT_FOUND.
+  for (const id of [randomUUID(), 'bukan-uuid']) {
+    const missing = await request(app)
+      .post(`/api/v1/admin/bookings/${id}/refund`)
+      .set('Authorization', bearer(admin))
+      .send(validReason);
+    assert.equal(missing.status, 404, id);
+    assert.equal(missing.body.error.code, 'NOT_FOUND', id);
+  }
+
+  // Non-admin → 403 FORBIDDEN.
+  for (const user of [customer, provider]) {
+    const forbidden = await request(app)
+      .post(`/api/v1/admin/bookings/${completed.id}/refund`)
+      .set('Authorization', bearer(user))
+      .send(validReason);
+    assert.equal(forbidden.status, 403, user.role);
+  }
+
+  // Gateway refund gagal → 502 GATEWAY_ERROR dan perubahan di-rollback.
+  gateway.failRefund = true;
+  const failed = await request(app)
+    .post(`/api/v1/admin/bookings/${completed.id}/refund`)
+    .set('Authorization', bearer(admin))
+    .send(validReason);
+  assert.equal(failed.status, 502);
+  assert.equal(failed.body.error.code, 'GATEWAY_ERROR');
+  assert.equal(bookings.rows.get(completed.id).status, 'completed');
+  assert.equal(payment.status, 'succeeded');
+  assert.equal(ledger.clawbacks.length, 0);
+  assert.equal(repo.actions.length, 0);
 });

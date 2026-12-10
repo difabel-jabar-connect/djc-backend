@@ -107,7 +107,7 @@ function fakeChat() {
           provider_display_name: 'Siti Rahmawati',
           provider_disability_type: b.provider_disability_type,
           customer_full_name: 'Budi Santoso',
-          was_accepted: b.status !== 'requested',
+          was_paid: b.status !== 'pending_payment',
           last_id: last?.id,
           last_sender_id: last?.sender_id,
           last_sender_role: last?.sender_role,
@@ -144,7 +144,7 @@ test('parseCookies membaca cookie djc_token dari header handshake', () => {
 
 test('riwayat pesan: otorisasi partisipan dan data aksesibilitas', async () => {
   const { app, chat } = setup();
-  const booking = chat.addBooking('accepted');
+  const booking = chat.addBooking('paid');
   const url = `/api/v1/bookings/${booking.id}/messages`;
 
   assert.equal((await request(app).get(url)).status, 401);
@@ -170,14 +170,16 @@ test('riwayat pesan: otorisasi partisipan dan data aksesibilitas', async () => {
     assert.equal(res.body.data.booking.can_send, user.role !== 'admin');
   }
 
-  // R-12: sebelum pesanan diterima, pelanggan belum melihat jenis disabilitas mitra.
-  const pending = chat.addBooking('requested');
+  // R-12: sebelum pesanan dibayar, pelanggan belum melihat jenis disabilitas mitra dan chat read-only.
+  const pending = chat.addBooking('pending_payment');
   const pendingUrl = `/api/v1/bookings/${pending.id}/messages`;
   const asCustomer = await request(app).get(pendingUrl).set('Authorization', bearer(customer));
   assert.equal(asCustomer.body.data.provider_disability_type, null);
+  assert.equal(asCustomer.body.data.booking.can_send, false);
   for (const user of [providerUser, admin]) {
     const res = await request(app).get(pendingUrl).set('Authorization', bearer(user));
     assert.equal(res.body.data.provider_disability_type, 'tunarungu', user.role);
+    assert.equal(res.body.data.booking.can_send, false, user.role);
   }
 });
 
@@ -231,7 +233,7 @@ test('kirim pesan: validasi, sanitasi, read-only, admin, dan akun suspended', as
     .send({ message_text: 'Halo' });
   assert.equal(stranger.status, 403);
 
-  const mine = chat.addBooking('accepted', { customerId: suspended.id });
+  const mine = chat.addBooking('paid', { customerId: suspended.id });
   const frozen = await request(app)
     .post(`/api/v1/bookings/${mine.id}/messages`)
     .set('Authorization', bearer(suspended))
@@ -243,7 +245,7 @@ test('kirim pesan: validasi, sanitasi, read-only, admin, dan akun suspended', as
     .set('Authorization', bearer(suspended));
   assert.equal(frozenRead.status, 200, 'akun suspended tetap boleh membaca');
 
-  for (const status of ['completed', 'cancelled', 'rejected']) {
+  for (const status of ['pending_payment', 'completed', 'expired', 'cancelled', 'refunded']) {
     const closed = chat.addBooking(status);
     const res = await request(app)
       .post(`/api/v1/bookings/${closed.id}/messages`)
@@ -252,7 +254,7 @@ test('kirim pesan: validasi, sanitasi, read-only, admin, dan akun suspended', as
     assert.equal(res.status, 400, status);
     assert.equal(res.body.error.code, 'CHAT_READ_ONLY', status);
   }
-  for (const status of ['requested', 'accepted']) {
+  for (const status of ['paid', 'in_progress']) {
     const open = chat.addBooking(status);
     const res = await request(app)
       .post(`/api/v1/bookings/${open.id}/messages`)
@@ -264,7 +266,7 @@ test('kirim pesan: validasi, sanitasi, read-only, admin, dan akun suspended', as
 
 test('paginasi riwayat dengan limit dan before_id', async () => {
   const { app, chat } = setup();
-  const booking = chat.addBooking('accepted');
+  const booking = chat.addBooking('paid');
   const url = `/api/v1/bookings/${booking.id}/messages`;
   for (let i = 1; i <= 5; i += 1) {
     await request(app)
@@ -300,7 +302,7 @@ test('paginasi riwayat dengan limit dan before_id', async () => {
 
 test('tandai dibaca hanya pesan yang diterima, lalu inbox menghitung unread', async () => {
   const { app, chat } = setup();
-  const booking = chat.addBooking('accepted');
+  const booking = chat.addBooking('paid');
   const url = `/api/v1/bookings/${booking.id}/messages`;
   await request(app)
     .post(url)
@@ -338,6 +340,17 @@ test('tandai dibaca hanya pesan yang diterima, lalu inbox menghitung unread', as
     .set('Authorization', bearer(providerUser));
   assert.equal(providerInbox.body.data[0].unread_count, 0);
   assert.equal(providerInbox.body.data[0].counterpart.name, 'Budi Santoso');
+
+  // Sebelum dibayar, nama pelanggan di inbox penyedia disingkat dan chat read-only.
+  const pending = chat.addBooking('pending_payment');
+  const providerInboxWithPending = await request(app)
+    .get('/api/v1/chat/inbox')
+    .set('Authorization', bearer(providerUser));
+  const pendingItem = providerInboxWithPending.body.data.find(
+    (item) => item.booking.id === pending.id,
+  );
+  assert.equal(pendingItem.counterpart.name, 'Budi S.');
+  assert.equal(pendingItem.can_send, false);
 
   assert.equal(
     (await request(app).patch(`${url}/read`).set('Authorization', bearer(admin))).status,
@@ -404,7 +417,7 @@ test('socket: handshake wajib login (auth token atau cookie djc_token)', async (
 test('socket: room, pesan real-time, typing, read receipt, dan read-only', async (t) => {
   const ctx = await startSocketServer();
   t.after(ctx.close);
-  const booking = ctx.chat.addBooking('accepted');
+  const booking = ctx.chat.addBooking('paid');
   const done = ctx.chat.addBooking('completed');
 
   const alice = ctx.client({ auth: { token: tokenOf(customer) } });
@@ -419,7 +432,7 @@ test('socket: room, pesan real-time, typing, read receipt, dan read-only', async
   assert.equal(sneaky.error.code, 'FORBIDDEN', 'bukan partisipan tidak bisa kirim');
 
   const joined = await emit(alice, 'join_room', { booking_id: booking.id });
-  assert.deepEqual(joined.data, { booking_id: booking.id, status: 'accepted', can_send: true });
+  assert.deepEqual(joined.data, { booking_id: booking.id, status: 'paid', can_send: true });
   assert.equal((await emit(bob, 'join_room', { booking_id: booking.id })).ok, true);
 
   // send_message → kedua peserta menerima new_message; penerima juga dapat inbox_updated.
@@ -491,7 +504,7 @@ test('socket: token yang dicabut setelah tersambung tidak bisa dipakai lagi', as
   const tokenBlacklist = createTokenBlacklist();
   const ctx = await startSocketServer({ tokenBlacklist });
   t.after(ctx.close);
-  const booking = ctx.chat.addBooking('accepted');
+  const booking = ctx.chat.addBooking('paid');
 
   const { token, jti } = signToken(customer);
   const socket = ctx.client({ auth: { token } });

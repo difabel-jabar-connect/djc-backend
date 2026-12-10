@@ -8,12 +8,13 @@ const { validate } = require('../utils/validate');
 const { decryptNik } = require('../utils/nik');
 
 const BOOKING_STATUSES = [
-  'requested',
-  'accepted',
+  'pending_payment',
+  'paid',
   'in_progress',
   'completed',
-  'rejected',
+  'expired',
   'cancelled',
+  'refunded',
 ];
 
 const idSchema = z.uuid();
@@ -152,13 +153,14 @@ const ADMIN_ACTIONS = [
   'create_category',
   'update_category',
   'create_provider',
+  'refund_booking',
 ];
 const listAuditSchema = z.object({
   action: blank(z.enum(ADMIN_ACTIONS, `Aksi tidak dikenal. Pilihan: ${ADMIN_ACTIONS.join(', ')}.`)),
   target_type: blank(
     z.enum(
-      ['user', 'provider_profile', 'review', 'category'],
-      'target_type: user, provider_profile, review, atau category.',
+      ['user', 'provider_profile', 'review', 'category', 'booking'],
+      'target_type: user, provider_profile, review, category, atau booking.',
     ),
   ),
   target_id: blank(z.uuid('target_id harus berupa UUID.')),
@@ -174,6 +176,13 @@ function sendPage(res, { items, total }, { page, limit }, toItem) {
 
 const suspendSchema = z.object({ reason: note(10, 'Alasan penangguhan') });
 const activateSchema = z.object({ reason: note(1, 'Catatan').optional() });
+const refundBookingSchema = z.object({
+  reason: z
+    .string('Alasan wajib diisi.')
+    .trim()
+    .min(10, 'Alasan minimal 10 karakter.')
+    .max(500, 'Alasan maksimal 500 karakter.'),
+});
 
 /** Mengubah hasil GROUP BY menjadi objek { nilai: jumlah } dengan semua kunci terisi. */
 function countBy(rows, key, keys) {
@@ -184,8 +193,16 @@ function countBy(rows, key, keys) {
 
 const notFound = (what) => new ApiError(404, 'NOT_FOUND', `${what} tidak ditemukan.`);
 
-/** BE-09: dasbor admin, verifikasi mitra, moderasi ulasan, penangguhan akun. */
-function createAdminRouter({ admin, users }) {
+/** BE-09: dasbor admin, verifikasi mitra, moderasi ulasan, penangguhan akun, refund sengketa. */
+function createAdminRouter({
+  admin,
+  users,
+  bookings,
+  payments,
+  ledger,
+  gateway,
+  now = () => new Date(),
+}) {
   const router = express.Router();
   router.use(requireAuth, requireRole('admin'), requireActiveUser({ users }));
 
@@ -193,6 +210,40 @@ function createAdminRouter({ admin, users }) {
     const row = idSchema.safeParse(id).success ? await find(id) : null;
     if (!row) throw notFound(what);
     return row;
+  }
+
+  function settleFor(at) {
+    return async (connection, { id, to }) => {
+      if (to === 'cancelled') {
+        const pendingPayments = await payments.listPendingForUpdate(connection, id);
+        for (const payment of pendingPayments) {
+          await payments.setStatus(connection, payment.id, {
+            from: 'pending',
+            to: 'expired',
+            at,
+          });
+          await gateway.expireInvoice(payment.gateway_invoice_id);
+        }
+        return;
+      }
+      if (to === 'refunded') {
+        const payment = await payments.findSucceededForUpdate(connection, id);
+        if (!payment) return;
+        try {
+          await gateway.refund({
+            invoiceId: payment.gateway_invoice_id,
+            amount: Number(payment.amount),
+          });
+        } catch {
+          throw new ApiError(502, 'GATEWAY_ERROR', 'Refund gagal diproses. Silakan coba lagi.');
+        }
+        await payments.setStatus(connection, payment.id, {
+          from: 'succeeded',
+          to: 'refunded',
+          at,
+        });
+      }
+    };
   }
 
   // GET /admin/dashboard
@@ -306,34 +357,124 @@ function createAdminRouter({ admin, users }) {
       q,
     } = validate(listBookingsSchema, req.query);
     const result = await admin.listBookings({ statuses: status, q, dateFrom, dateTo, page, limit });
-    return sendPage(res, result, { page, limit }, (row) => ({
-      id: row.id,
-      code: row.code,
-      status: row.status,
-      scheduled_date:
-        row.scheduled_date instanceof Date
-          ? row.scheduled_date.toISOString().slice(0, 10)
-          : String(row.scheduled_date).slice(0, 10),
-      start_time: String(row.start_time).slice(0, 5),
-      service_mode: row.service_mode,
-      location_area: row.location_area,
-      pricing_type_snapshot: row.pricing_type_snapshot,
-      estimated_total: Number(row.estimated_total),
-      final_total: row.final_total === null ? null : Number(row.final_total),
-      payment: {
-        method: row.payment_method,
-        status: row.payment_status,
-        paid_at: row.paid_at,
+    return sendPage(res, result, { page, limit }, (row) => {
+      const total = Number(row.price_total);
+      const commission = Number(row.commission_amount);
+      return {
+        id: row.id,
+        code: row.code,
+        status: row.status,
+        scheduled_date:
+          row.scheduled_date instanceof Date
+            ? row.scheduled_date.toISOString().slice(0, 10)
+            : String(row.scheduled_date).slice(0, 10),
+        start_time: String(row.start_time).slice(0, 5),
+        service_mode: row.service_mode,
+        location_area: row.location_area,
+        pricing_type_snapshot: row.pricing_type_snapshot,
+        estimated_total: Number(row.estimated_total),
+        final_total: row.final_total === null ? null : Number(row.final_total),
+        price: {
+          total,
+          commission,
+          net: total - commission,
+        },
+        payment: {
+          due_at: row.payment_due_at ?? null,
+          paid_at: row.paid_at ?? null,
+          refunded_at: row.refunded_at ?? null,
+        },
+        provider_done_at: row.provider_done_at ?? null,
+        completed_at: row.completed_at ?? null,
+        cancelled_by: row.cancelled_by,
+        status_reason: row.status_reason,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+        service: { id: row.service_id, title: row.service_title },
+        category: { id: row.category_id, name: row.category_name },
+        provider: {
+          id: row.provider_id,
+          display_name: row.provider_name,
+          city: row.provider_city,
+        },
+        customer: { id: row.customer_id, name: row.customer_name },
+      };
+    });
+  });
+
+  // POST /admin/bookings/:id/refund — refund sengketa pesanan selesai + clawback pendapatan mitra
+  router.post('/bookings/:id/refund', async (req, res) => {
+    const { reason } = validate(refundBookingSchema, req.body ?? {});
+    const existing = idSchema.safeParse(req.params.id).success
+      ? await bookings.findById(req.params.id)
+      : null;
+    if (!existing) throw notFound('Pesanan');
+
+    const at = now();
+    let clawback = 0;
+    const updated = await bookings.transition(existing.id, {
+      to: 'refunded',
+      changedBy: req.auth.userId,
+      decide: (current) => {
+        if (!current) throw notFound('Pesanan');
+        if (current.status !== 'completed') {
+          throw new ApiError(
+            409,
+            'INVALID_TRANSITION',
+            'Hanya pesanan selesai yang bisa direfund admin.',
+          );
+        }
+        clawback = Number(current.price_total) - Number(current.commission_amount);
+        return {
+          changes: { cancelled_by: 'admin', status_reason: reason, refunded_at: at },
+          reason,
+          effects: async (connection, cur) => {
+            const payment = await payments.findSucceededForUpdate(connection, cur.id);
+            if (!payment) {
+              throw new ApiError(
+                409,
+                'PAYMENT_NOT_FOUND',
+                'Data pembayaran pesanan ini tidak ditemukan.',
+              );
+            }
+            try {
+              await gateway.refund({
+                invoiceId: payment.gateway_invoice_id,
+                amount: Number(payment.amount),
+              });
+            } catch {
+              throw new ApiError(502, 'GATEWAY_ERROR', 'Refund gagal diproses. Silakan coba lagi.');
+            }
+            await payments.setStatus(connection, payment.id, {
+              from: 'succeeded',
+              to: 'refunded',
+              at,
+            });
+            await ledger.insertClawback(connection, {
+              providerId: cur.provider_id,
+              bookingId: cur.id,
+              amount: clawback,
+              availableAt: at,
+            });
+            await admin.recordAction(connection, {
+              adminId: req.auth.userId,
+              action: 'refund_booking',
+              targetType: 'booking',
+              targetId: cur.id,
+              note: reason,
+            });
+          },
+        };
       },
-      cancelled_by: row.cancelled_by,
-      status_reason: row.status_reason,
-      created_at: row.created_at,
-      updated_at: row.updated_at,
-      service: { id: row.service_id, title: row.service_title },
-      category: { id: row.category_id, name: row.category_name },
-      provider: { id: row.provider_id, display_name: row.provider_name, city: row.provider_city },
-      customer: { id: row.customer_id, name: row.customer_name },
-    }));
+    });
+
+    return sendSuccess(res, {
+      id: updated.id,
+      code: updated.code,
+      status: updated.status,
+      refunded_at: updated.refunded_at,
+      clawback,
+    });
   });
 
   // AD11: jejak audit admin_actions (hanya baca), terbaru dulu.
@@ -496,11 +637,14 @@ function createAdminRouter({ admin, users }) {
         status === 'suspended' ? 'Akun ini sudah dinonaktifkan.' : 'Akun ini sudah aktif.',
       );
     }
+    const at = now();
     const cancelledBookings = await admin.setUserStatus({
       adminId: req.auth.userId,
       user,
       status,
       reason: body.reason || null,
+      now: at,
+      settleBooking: settleFor(at),
     });
     return sendSuccess(res, {
       user: { id: user.id, role: user.role, name: user.full_name, email: user.email, status },
