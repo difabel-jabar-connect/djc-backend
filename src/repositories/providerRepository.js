@@ -100,7 +100,11 @@ async function findOwnByUserId(userId) {
             p.disability_type, p.alumni_reg_no, p.address_detail, p.city, p.district,
             p.lat, p.lng, p.public_lat, p.public_lng, p.service_radius_km,
             p.verification_status, p.rating_avg, p.rating_count,
-            p.nik_encrypted, p.nik_hash IS NOT NULL AS has_nik, p.nik_submitted_at, u.phone
+            p.nik_encrypted, p.nik_hash IS NOT NULL AS has_nik, p.nik_submitted_at, u.phone,
+            (SELECT a.note FROM admin_actions a
+             WHERE a.target_type = 'provider_profile' AND a.target_id = p.id
+               AND a.action = 'reject_provider'
+             ORDER BY a.created_at DESC LIMIT 1) AS last_rejection_note
      FROM provider_profiles p JOIN users u ON u.id = p.user_id
      WHERE p.user_id = ? LIMIT 1`,
     [userId],
@@ -117,10 +121,13 @@ async function findOwnByUserId(userId) {
   }
   const safeRow = { ...row };
   delete safeRow.nik_encrypted;
+  delete safeRow.last_rejection_note;
   return {
     ...safeRow,
     has_nik: Boolean(row.has_nik),
     nik_masked: nikMasked,
+    // Alasan penolakan hanya relevan selama profil berstatus ditolak.
+    rejection_note: row.verification_status === 'rejected' ? row.last_rejection_note : null,
     communication_prefs: parsePrefs(row.communication_prefs),
     lat: toNumber(row.lat),
     lng: toNumber(row.lng),
@@ -183,6 +190,20 @@ async function updateProfile({ profileId, userId }, changes) {
     connection.release();
   }
   return findOwnByUserId(userId);
+}
+
+/**
+ * Mengembalikan profil yang ditolak ke antrean verifikasi setelah penyedia memperbaiki datanya.
+ * Hanya berlaku dari status `rejected`; mengembalikan false bila status sudah berubah.
+ */
+async function resubmitVerification(profileId) {
+  const [result] = await db.getPool().query(
+    `UPDATE provider_profiles
+     SET verification_status = 'pending', verified_by = NULL, verified_at = NULL
+     WHERE id = ? AND verification_status = 'rejected'`,
+    [profileId],
+  );
+  return result.affectedRows === 1;
 }
 
 async function listAvailability(profileId) {
@@ -283,6 +304,7 @@ module.exports = {
   findPublicById,
   findOwnByUserId,
   updateProfile,
+  resubmitVerification,
   listAvailability,
   replaceAvailability,
   updatePhoto,

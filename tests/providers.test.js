@@ -3,6 +3,7 @@
 process.env.NODE_ENV = 'test';
 
 const test = require('node:test');
+const { describe, it } = test;
 const assert = require('node:assert/strict');
 const { randomUUID } = require('node:crypto');
 const request = require('supertest');
@@ -103,6 +104,12 @@ function fakeProviders({ userId, verification = 'pending', userStatus = 'active'
         profile.public_lng = fuzzCoordinate(changes.lng);
       }
       return { ...profile };
+    },
+    async resubmitVerification(profileId) {
+      assert.equal(profileId, profile.id);
+      if (profile.verification_status !== 'rejected') return false;
+      profile.verification_status = 'pending';
+      return true;
     },
     async listAvailability() {
       return slots;
@@ -501,4 +508,39 @@ test('PUT /provider/nik: simpan terenkripsi + hash, tolak duplikat/format salah/
     .set('Authorization', bearer(customerUser))
     .send({ nik });
   assert.equal(asCustomer.status, 403);
+});
+
+describe('POST /provider/verification/resubmit', () => {
+  const url = '/api/v1/provider/verification/resubmit';
+
+  it('penyedia yang ditolak dan datanya lengkap kembali ke antrean verifikasi', async () => {
+    const { app, providers } = setup({ verification: 'rejected' });
+    providers.profile.has_nik = true;
+    const res = await request(app).post(url).set('Authorization', bearer(providerUser));
+    assert.equal(res.status, 200);
+    assert.equal(res.body.data.verification_status, 'pending');
+    assert.equal(providers.profile.verification_status, 'pending');
+  });
+
+  it('menolak pengajuan ulang bila titik lokasi atau NIK belum ada', async () => {
+    const { app, providers } = setup({ verification: 'rejected' });
+    providers.profile.lat = null;
+    const res = await request(app).post(url).set('Authorization', bearer(providerUser));
+    assert.equal(res.status, 400);
+    assert.match(res.body.error.message, /NIK/);
+    assert.match(res.body.error.message, /titik lokasi/);
+    assert.equal(providers.profile.verification_status, 'rejected');
+  });
+
+  it('hanya untuk profil berstatus ditolak', async () => {
+    const { app } = setup({ verification: 'pending' });
+    const res = await request(app).post(url).set('Authorization', bearer(providerUser));
+    assert.equal(res.status, 409);
+  });
+
+  it('pelanggan tidak boleh memakai endpoint ini', async () => {
+    const { app } = setup({ verification: 'rejected' });
+    const res = await request(app).post(url).set('Authorization', bearer(customerUser));
+    assert.equal(res.status, 403);
+  });
 });

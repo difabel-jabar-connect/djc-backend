@@ -252,6 +252,31 @@ function createProviderSelfRouter({ providers, reviews, users }) {
     return sendSuccess(res, profile);
   });
 
+  // POST /provider/verification/resubmit: penyedia yang ditolak mengajukan verifikasi ulang
+  // setelah memperbaiki datanya. Syarat kelengkapannya sama dengan saat admin menyetujui.
+  router.post('/verification/resubmit', async (req, res) => {
+    const current = await ownProfile(req);
+    if (current.verification_status !== 'rejected') {
+      throw new ApiError(409, 'CONFLICT', 'Profil ini tidak sedang berstatus ditolak.');
+    }
+    const missing = [
+      !current.has_nik && 'NIK',
+      !current.address_detail && 'alamat lengkap',
+      current.lat === null && 'titik lokasi peta',
+    ].filter(Boolean);
+    if (missing.length) {
+      throw new ApiError(
+        400,
+        'VALIDATION_ERROR',
+        `Lengkapi ${missing.join(', ')} sebelum mengajukan verifikasi ulang.`,
+      );
+    }
+    if (!(await providers.resubmitVerification(current.id))) {
+      throw new ApiError(409, 'CONFLICT', 'Profil ini tidak sedang berstatus ditolak.');
+    }
+    return sendSuccess(res, await ownProfile(req));
+  });
+
   // PUT /provider/nik: simpan NIK terenkripsi + hash untuk verifikasi admin (tanpa plaintext di DB).
   router.put('/nik', async (req, res) => {
     const body = validate(nikSchema, req.body);
