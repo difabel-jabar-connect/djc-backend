@@ -804,6 +804,32 @@ test('alur paid → in_progress → ditandai selesai → konfirmasi → complete
   );
 });
 
+test('konfirmasi pesanan per jam mengisi jam aktual = jam yang dipesan (syarat CHECK completed)', async () => {
+  const { app, bookings, setNow } = setup();
+  const booking = await createBooking(app, {
+    service_id: SERVICES.hourly.id,
+    scheduled_date: MONDAY,
+    start_time: '11:00',
+    service_mode: 'at_customer',
+    quantity: 3,
+    location_area: 'Bekasi Timur',
+    location_address: 'Jl. Melati No. 10',
+    location_lat: -6.24,
+    location_lng: 106.98,
+  });
+  markPaid(bookings, booking.id);
+  assert.equal((await act(app, providerUser, booking.id, 'start')).status, 200);
+  setNow(new Date(NOW.getTime() + 3600000));
+  assert.equal((await act(app, providerUser, booking.id, 'finish')).status, 200);
+  setNow(new Date(NOW.getTime() + 2 * 3600000));
+
+  const confirmed = await act(app, customer, booking.id, 'confirm');
+  assert.equal(confirmed.status, 200, JSON.stringify(confirmed.body));
+  assert.equal(confirmed.body.data.status, 'completed');
+  assert.equal(confirmed.body.data.actual_quantity, 3);
+  assert.equal(confirmed.body.data.final_total, 120000);
+});
+
 test('start hanya pada atau setelah tanggal jadwal (WIB)', async () => {
   const { app, bookings } = setup();
   const booking = await createBooking(app, { ...fixedBody, scheduled_date: NEXT_MONDAY });

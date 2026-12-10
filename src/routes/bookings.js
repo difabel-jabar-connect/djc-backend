@@ -682,7 +682,14 @@ function createBookingsRouter({
         }
         const availableAt = new Date(at.getTime() + config.payments.holdDays * 86400000);
         return {
-          changes: { completed_at: at, final_total: Number(current.price_total) },
+          changes: {
+            completed_at: at,
+            final_total: Number(current.price_total),
+            // Per jam: jam aktual = jam yang dipesan & dibayar (estimasi = total final).
+            ...(current.pricing_type_snapshot === 'hourly'
+              ? { actual_quantity: Number(current.quantity) }
+              : {}),
+          },
           effects: (connection, cur) =>
             ledger.insertCompletion(connection, {
               providerId: cur.provider_id,

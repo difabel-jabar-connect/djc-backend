@@ -207,7 +207,25 @@ test(
       provider_done_at: new Date('2026-11-01T05:00:00.000Z'),
       confirm_due_at: new Date('2026-11-02T05:00:00.000Z'),
     });
-    await knex('bookings').insert([overduePay, freshPay, dueConfirm, freshConfirm]);
+    // Layanan per jam: tanpa actual_quantity, baris 'completed' melanggar CHECK di database.
+    const dueConfirmHourly = booking('in_progress', {
+      pricing_type_snapshot: 'hourly',
+      unit_price_snapshot: 60000,
+      quantity: 3,
+      estimated_total: 180000,
+      price_total: 180000,
+      commission_amount: 18000,
+      start_time: '12:00',
+      provider_done_at: new Date('2026-11-01T02:00:00.000Z'),
+      confirm_due_at: new Date('2026-11-02T02:00:00.000Z'),
+    });
+    await knex('bookings').insert([
+      overduePay,
+      freshPay,
+      dueConfirm,
+      freshConfirm,
+      dueConfirmHourly,
+    ]);
 
     const pendingInvoiceId = `inv_uji_${suffix}`;
     await knex('payments').insert({
@@ -290,6 +308,17 @@ test(
       assert.equal(new Date(entry.available_at).getTime(), expectedAvailableMs);
     }
     assert.equal(await bookingRepository.autoConfirmOne(dueConfirm.id, checkNow, 3), null);
+
+    // Pesanan per jam: jam aktual = jam yang dipesan & dibayar (K9: estimasi = total final).
+    assert.deepEqual(await bookingRepository.autoConfirmOne(dueConfirmHourly.id, checkNow, 3), {
+      id: dueConfirmHourly.id,
+    });
+    const hourlyRow = await knex('bookings').where({ id: dueConfirmHourly.id }).first();
+    assert.equal(hourlyRow.status, 'completed');
+    assert.equal(Number(hourlyRow.actual_quantity), 3);
+    assert.equal(Number(hourlyRow.final_total), 180000);
+    const hourlyLedger = await knex('ledger_entries').where({ booking_id: dueConfirmHourly.id });
+    assert.equal(hourlyLedger.length, 2);
 
     // Baris yang sedang dikunci transaksi lain (FOR UPDATE) dilewati (null), lalu diproses
     // pada putaran berikutnya setelah kunci dilepas.

@@ -418,7 +418,9 @@ async function autoConfirmOne(id, now, holdDays) {
 
       await connection.query(
         `UPDATE bookings
-         SET status = 'completed', completed_at = ?, final_total = price_total
+         SET status = 'completed', completed_at = ?, final_total = price_total,
+             actual_quantity = CASE WHEN pricing_type_snapshot = 'hourly' THEN quantity
+                                    ELSE actual_quantity END
          WHERE id = ?`,
         [nowDate, id],
       );
