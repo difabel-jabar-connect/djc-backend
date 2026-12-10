@@ -96,14 +96,21 @@ function createDevSimulationRouter({
   router.get('/state', async (req, res) => {
     const currentNow = now();
     const offsetMs = clock.offsetMs();
-    const [nextTransferOutcome, accounts, pendingPayments, recentPayouts, pendingBanks] =
-      await Promise.all([
-        gateway.getNextTransferOutcome(),
-        devSim.listAccounts(),
-        devSim.listPendingPayments(),
-        devSim.listRecentPayouts(),
-        devSim.listPendingBankAccounts(),
-      ]);
+    const [
+      nextTransferOutcome,
+      accounts,
+      pendingPayments,
+      recentPayouts,
+      pendingBanks,
+      recentCompleted,
+    ] = await Promise.all([
+      gateway.getNextTransferOutcome(),
+      devSim.listAccounts(),
+      devSim.listPendingPayments(),
+      devSim.listRecentPayouts(),
+      devSim.listPendingBankAccounts(),
+      devSim.listRecentCompleted?.() ?? [],
+    ]);
 
     const pendingBankAccounts = pendingBanks.map((account) => ({
       ...account,
@@ -123,6 +130,7 @@ function createDevSimulationRouter({
       pending_payments: pendingPayments,
       recent_payouts: recentPayouts,
       pending_bank_accounts: pendingBankAccounts,
+      recent_completed: recentCompleted,
       jobs: JOB_NAMES,
     });
   });

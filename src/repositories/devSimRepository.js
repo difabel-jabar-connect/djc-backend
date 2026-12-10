@@ -108,6 +108,21 @@ async function listRecentPayouts(limit = 20) {
   }));
 }
 
+/** Pesanan selesai terbaru (untuk simulasi refund setelah dana dicairkan). */
+async function listRecentCompleted(limit = 20) {
+  const [rows] = await db.getPool().query(
+    `SELECT b.id AS booking_id, b.code, pp.display_name AS provider_name, b.price_total,
+            b.completed_at
+     FROM bookings b
+     JOIN provider_profiles pp ON pp.id = b.provider_id
+     WHERE b.status = 'completed'
+     ORDER BY b.completed_at DESC, b.id DESC
+     LIMIT ?`,
+    [Number(limit)],
+  );
+  return rows.map((row) => ({ ...row, price_total: Number(row.price_total) }));
+}
+
 /** Rekening bank penyedia yang sedang menunggu verifikasi OTP. */
 async function listPendingBankAccounts() {
   const [rows] = await db.getPool().query(
@@ -160,6 +175,7 @@ module.exports = {
   listPendingPayments,
   findLatestPendingPayment,
   listRecentPayouts,
+  listRecentCompleted,
   listPendingBankAccounts,
   findPayout,
   resetTransactions,
