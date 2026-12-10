@@ -1,5 +1,6 @@
 const express = require('express');
 const createHealthRouter = require('./health');
+const { createPaymentsWebhookRouter } = require('./paymentsWebhook');
 const createAuthRouter = require('./auth');
 const { createAccountRouter } = require('./account');
 const { createProvidersRouter, createProviderSelfRouter } = require('./providers');
@@ -15,6 +16,7 @@ const { createBookingMessagesRouter, createChatRouter } = require('./chat');
 function createApiRouter(deps) {
   const router = express.Router();
 
+  router.use('/payments', createPaymentsWebhookRouter(deps));
   router.use('/health', createHealthRouter(deps));
   router.use('/auth', createAuthRouter(deps));
   router.use('/me', createAccountRouter(deps));

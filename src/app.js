@@ -12,6 +12,8 @@ const providerRepository = require('./repositories/providerRepository');
 const categoryRepository = require('./repositories/categoryRepository');
 const serviceRepository = require('./repositories/serviceRepository');
 const bookingRepository = require('./repositories/bookingRepository');
+const paymentRepository = require('./repositories/paymentRepository');
+const ledgerRepository = require('./repositories/ledgerRepository');
 const reviewRepository = require('./repositories/reviewRepository');
 const adminRepository = require('./repositories/adminRepository');
 const chatRepository = require('./repositories/chatRepository');
@@ -21,6 +23,7 @@ const { createCloudinary } = require('./services/cloudinary');
 const { createCache } = require('./services/cache');
 const { createGoogleOAuth } = require('./services/googleOAuth');
 const { createChatHub } = require('./services/chat');
+const { createClock } = require('./services/clock');
 const { createRateLimitStore } = require('./services/rateLimitStore');
 const { createTokenBlacklist } = require('./services/tokenBlacklist');
 const { createGateway } = require('./payments/gateway');
@@ -41,6 +44,8 @@ function createApp({
   categories = categoryRepository,
   services = serviceRepository,
   bookings = bookingRepository,
+  payments = paymentRepository,
+  ledger = ledgerRepository,
   reviews = reviewRepository,
   admin = adminRepository,
   chat = chatRepository,
@@ -56,7 +61,8 @@ function createApp({
   pingRedis = redis ? () => redis.ping() : null,
   cache = createCache({ redis }),
   tokenBlacklist = createTokenBlacklist({ redis }),
-  now,
+  clock = createClock(),
+  now = clock.now,
   loginLimit,
   registerLimit,
   resetLimit,
@@ -89,7 +95,8 @@ function createApp({
   // Endpoint upload gambar memakai parser JSON sendiri dengan batas lebih besar
   // (src/routes/imageUpload.js); endpoint lain tetap dibatasi 1 MB.
   const jsonBody = express.json({ limit: '1mb' });
-  const uploadPaths = /^\/api\/v1\/(provider\/(photo|portfolio|payment-accounts)|me\/photo)\/?$/;
+  const uploadPaths =
+    /^\/api\/v1\/(provider\/(photo|portfolio|payment-accounts)|me\/photo|payments\/webhook)\/?$/;
   app.use((req, res, next) => (uploadPaths.test(req.path) ? next() : jsonBody(req, res, next)));
   app.use(cookieParser());
 
@@ -138,6 +145,8 @@ function createApp({
       categories,
       services,
       bookings,
+      payments,
+      ledger,
       reviews,
       admin,
       chat,
@@ -151,6 +160,7 @@ function createApp({
       pingRedis,
       cache,
       tokenBlacklist,
+      clock,
       now,
       loginLimit,
       registerLimit,

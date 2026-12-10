@@ -1,5 +1,5 @@
 // Tes privasi kontak dan alamat booking (BE-07): untuk setiap status dan setiap pihak,
-// kontak/alamat lawan transaksi hanya terbuka saat accepted/in_progress.
+// kontak/alamat lawan transaksi hanya terbuka saat paid/in_progress.
 process.env.NODE_ENV = 'test';
 
 const test = require('node:test');
@@ -10,8 +10,16 @@ const createApp = require('../src/app');
 const { contactAccess } = require('../src/routes/bookings');
 const { signToken } = require('../src/utils/token');
 
-const STATUSES = ['requested', 'accepted', 'in_progress', 'completed', 'rejected', 'cancelled'];
-const OPEN = new Set(['accepted', 'in_progress']);
+const STATUSES = [
+  'pending_payment',
+  'paid',
+  'in_progress',
+  'completed',
+  'expired',
+  'cancelled',
+  'refunded',
+];
+const OPEN = new Set(['paid', 'in_progress']);
 
 const customer = { id: randomUUID(), role: 'customer', status: 'active' };
 const providerUser = { id: randomUUID(), role: 'provider', status: 'active' };
@@ -26,7 +34,7 @@ const SECRET = {
 };
 
 /** Satu baris booking lengkap (seperti hasil repository) dengan status dan mode tertentu. */
-function bookingRow({ status, mode, wasAccepted = false }) {
+function bookingRow({ status, mode, wasPaid = false }) {
   return {
     id: randomUUID(),
     code: 'DJC-UJI',
@@ -43,7 +51,7 @@ function bookingRow({ status, mode, wasAccepted = false }) {
     provider_phone: SECRET.providerPhone,
     customer_full_name: 'Budi Santoso',
     customer_phone: SECRET.customerPhone,
-    was_accepted: wasAccepted ? 1 : 0,
+    was_paid: wasPaid ? 1 : 0,
     scheduled_date: '2026-11-09',
     start_time: '09:00:00',
     service_mode: mode,
@@ -58,7 +66,15 @@ function bookingRow({ status, mode, wasAccepted = false }) {
     estimated_total: 50000,
     actual_quantity: null,
     final_total: null,
-    cancelled_by: status === 'cancelled' ? 'customer' : null,
+    price_total: 50000,
+    commission_amount: 5000,
+    payment_due_at: new Date('2026-11-09T02:30:00.000Z'),
+    paid_at: wasPaid ? new Date('2026-11-09T02:10:00.000Z') : null,
+    provider_done_at: null,
+    confirm_due_at: null,
+    completed_at: null,
+    refunded_at: status === 'refunded' ? new Date('2026-11-09T02:20:00.000Z') : null,
+    cancelled_by: status === 'cancelled' || status === 'refunded' ? 'customer' : null,
     status_reason: null,
     history: [],
   };
@@ -82,12 +98,17 @@ function appWith(rows) {
       return { items, total: items.length };
     },
   };
+  const payments = {
+    async findReusable() {
+      return null;
+    },
+  };
   const users = {
     async findById(id) {
       return [customer, providerUser, admin].find((user) => user.id === id) ?? null;
     },
   };
-  return createApp({ bookings, users });
+  return createApp({ bookings, payments, users });
 }
 
 const bearer = (user) => `Bearer ${signToken(user).token}`;
@@ -98,7 +119,7 @@ test('contactAccess: tabel buka-tutup untuk setiap status, pihak, dan mode layan
   for (const status of STATUSES) {
     const open = OPEN.has(status);
     for (const mode of ['at_customer', 'at_provider']) {
-      const row = { status, service_mode: mode, was_accepted: 0 };
+      const row = { status, service_mode: mode, was_paid: 0 };
 
       const asProvider = contactAccess(row, 'provider');
       assert.equal(asProvider.customerPhone, open, `provider/${status}/${mode}: telepon customer`);
@@ -133,40 +154,37 @@ test('contactAccess: tabel buka-tutup untuk setiap status, pihak, dan mode layan
   }
 });
 
-test('nama customer untuk provider: inisial saat requested, lengkap setelah pernah diterima', () => {
+test('nama customer untuk provider: inisial saat pending_payment, lengkap setelah pernah dibayar', () => {
   assert.equal(
-    contactAccess({ status: 'requested', was_accepted: 0 }, 'provider').customerFullName,
+    contactAccess({ status: 'pending_payment', was_paid: 0 }, 'provider').customerFullName,
+    false,
+  );
+  assert.equal(contactAccess({ status: 'paid', was_paid: 1 }, 'provider').customerFullName, true);
+  assert.equal(
+    contactAccess({ status: 'completed', was_paid: 1 }, 'provider').customerFullName,
+    true,
+  );
+  assert.equal(
+    contactAccess({ status: 'refunded', was_paid: 1 }, 'provider').customerFullName,
+    true,
+  );
+  assert.equal(
+    contactAccess({ status: 'cancelled', was_paid: 0 }, 'provider').customerFullName,
     false,
   );
   assert.equal(
-    contactAccess({ status: 'accepted', was_accepted: 1 }, 'provider').customerFullName,
-    true,
-  );
-  assert.equal(
-    contactAccess({ status: 'completed', was_accepted: 1 }, 'provider').customerFullName,
-    true,
-  );
-  assert.equal(
-    contactAccess({ status: 'cancelled', was_accepted: 1 }, 'provider').customerFullName,
-    true,
-  );
-  assert.equal(
-    contactAccess({ status: 'cancelled', was_accepted: 0 }, 'provider').customerFullName,
-    false,
-  );
-  assert.equal(
-    contactAccess({ status: 'rejected', was_accepted: 0 }, 'provider').customerFullName,
+    contactAccess({ status: 'expired', was_paid: 0 }, 'provider').customerFullName,
     false,
   );
 });
 
-test('GET /bookings/:id: tidak ada kebocoran kontak/alamat lawan transaksi di luar accepted/in_progress', async () => {
+test('GET /bookings/:id: tidak ada kebocoran kontak/alamat lawan transaksi di luar paid/in_progress', async () => {
   for (const status of STATUSES) {
     for (const mode of ['at_customer', 'at_provider']) {
       const row = bookingRow({
         status,
         mode,
-        wasAccepted: status !== 'requested' && status !== 'rejected',
+        wasPaid: !['pending_payment', 'expired', 'cancelled'].includes(status),
       });
       const app = appWith([row]);
       const open = OPEN.has(status);
@@ -210,8 +228,8 @@ test('GET /bookings/:id: tidak ada kebocoran kontak/alamat lawan transaksi di lu
   }
 });
 
-test('requested: provider hanya melihat area dan nama singkat, tidak ada data privat customer', async () => {
-  const row = bookingRow({ status: 'requested', mode: 'at_customer' });
+test('pending_payment: provider hanya melihat area dan nama singkat, tidak ada data privat customer', async () => {
+  const row = bookingRow({ status: 'pending_payment', mode: 'at_customer' });
   const app = appWith([row]);
 
   const body = (
@@ -228,7 +246,7 @@ test('requested: provider hanya melihat area dan nama singkat, tidak ada data pr
 
 test('GET /bookings (daftar) memakai aturan yang sama dengan detail', async () => {
   const rows = STATUSES.map((status) =>
-    bookingRow({ status, mode: 'at_customer', wasAccepted: OPEN.has(status) }),
+    bookingRow({ status, mode: 'at_customer', wasPaid: OPEN.has(status) }),
   );
   const app = appWith(rows);
 

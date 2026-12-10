@@ -1,5 +1,5 @@
-// Tes booking dan transisi status tanpa MySQL: repository booking diganti versi in-memory
-// yang menjalankan `decide` sama seperti repository asli.
+// Tes booking, pembayaran gateway, dan transisi status tanpa MySQL: repository diganti
+// versi in-memory yang menjalankan cek bentrok, `decide`, dan `effects` seperti asli.
 process.env.NODE_ENV = 'test';
 
 const test = require('node:test');
@@ -7,6 +7,7 @@ const assert = require('node:assert/strict');
 const { randomUUID } = require('node:crypto');
 const request = require('supertest');
 const createApp = require('../src/app');
+const env = require('../src/config/env');
 const { shortName, todayInJakarta } = require('../src/routes/bookings');
 const { signToken } = require('../src/utils/token');
 
@@ -25,7 +26,7 @@ const PROVIDER_ID = randomUUID();
 const OTHER_PROVIDER_ID = randomUUID();
 
 // "Hari ini" tetap untuk tes: Senin 2 November 2026 pukul 10.00 WIB.
-const NOW = new Date('2026-11-02T03:00:00Z');
+const NOW = new Date('2026-11-02T03:00:00.000Z');
 const MONDAY = '2026-11-02';
 const NEXT_MONDAY = '2026-11-09';
 
@@ -34,6 +35,13 @@ const SERVICES = {
     id: randomUUID(),
     pricing_type: 'fixed',
     price_amount: 50000,
+    min_hours: null,
+    service_mode: 'both',
+  },
+  premium: {
+    id: randomUUID(),
+    pricing_type: 'fixed',
+    price_amount: 150000,
     min_hours: null,
     service_mode: 'both',
   },
@@ -77,6 +85,7 @@ function fakeBookings() {
     [OTHER_PROVIDER_ID, otherProviderUser.id],
   ]);
   const withHistory = (row) => (row ? { ...row, history: [...row.history] } : null);
+
   return {
     rows,
     async findBookableService(id) {
@@ -90,28 +99,44 @@ function fakeBookings() {
     async findProviderProfileId(userId) {
       return [...owners].find(([, user]) => user === userId)?.[0] ?? null;
     },
-    async findCreateConflict({ customerId, providerId, date, startSec, endSec }) {
-      // Sama dengan repository asli: booking aktif yang jamnya tumpang tindih.
+    async create(booking, { changedBy, now }) {
+      const [h, m] = String(booking.startTime).split(':').map(Number);
+      const startSec = h * 3600 + m * 60;
+      const endSec = startSec + Number(booking.quantity) * 3600;
+
+      // Sama dengan repository asli: paid/in_progress atau pending_payment yang belum lewat batas.
       const overlapping = [...rows.values()].filter((row) => {
         const start =
           Number(row.start_time.slice(0, 2)) * 3600 + Number(row.start_time.slice(3, 5)) * 60;
+        const holdsSlot =
+          row.status === 'paid' ||
+          row.status === 'in_progress' ||
+          (row.status === 'pending_payment' && new Date(row.payment_due_at) > now);
         return (
-          row.provider_id === providerId &&
-          row.scheduled_date === date &&
-          ['requested', 'accepted', 'in_progress'].includes(row.status) &&
+          row.provider_id === booking.providerId &&
+          row.scheduled_date === booking.scheduledDate &&
+          holdsSlot &&
           start < endSec &&
           start + Number(row.quantity) * 3600 > startSec
         );
       });
-      if (overlapping.some((row) => row.customer_id === customerId)) return 'customer';
-      if (overlapping.some((row) => row.status !== 'requested')) return 'provider';
-      return null;
-    },
-    async create(booking, { changedBy }) {
+      if (overlapping.some((row) => row.customer_id === booking.customerId)) {
+        throw Object.assign(new Error('Jadwal bentrok.'), {
+          code: 'SLOT_CONFLICT',
+          conflict: 'customer',
+        });
+      }
+      if (overlapping.length > 0) {
+        throw Object.assign(new Error('Jadwal bentrok.'), {
+          code: 'SLOT_CONFLICT',
+          conflict: 'provider',
+        });
+      }
+
       const row = {
         id: randomUUID(),
         code: `DJC-${rows.size + 1}`,
-        status: 'requested',
+        status: 'pending_payment',
         customer_id: booking.customerId,
         provider_id: booking.providerId,
         service_id: booking.serviceId,
@@ -137,13 +162,25 @@ function fakeBookings() {
         estimated_total: booking.estimatedTotal,
         actual_quantity: null,
         final_total: null,
-        payment_method: booking.paymentMethod,
-        payment_status: 'unpaid',
+        price_total: booking.priceTotal,
+        commission_amount: booking.commissionAmount,
+        payment_due_at: booking.paymentDueAt,
         paid_at: null,
+        provider_done_at: null,
+        confirm_due_at: null,
+        completed_at: null,
+        refunded_at: null,
         cancelled_by: null,
         status_reason: null,
+        was_paid: 0,
+        has_review: 0,
         history: [
-          { from_status: null, to_status: 'requested', changed_by_role: 'customer', reason: null },
+          {
+            from_status: null,
+            to_status: 'pending_payment',
+            changed_by_role: 'customer',
+            reason: null,
+          },
         ],
         changedBy,
       };
@@ -152,12 +189,6 @@ function fakeBookings() {
     },
     async findById(id) {
       return withHistory(rows.get(id));
-    },
-    async markPaid(id) {
-      const row = rows.get(id);
-      if (row.payment_status === 'paid') return null;
-      Object.assign(row, { payment_status: 'paid', paid_at: NOW });
-      return withHistory(row);
     },
     async list({ customerId, providerId, statuses, page, limit }) {
       const items = [...rows.values()].filter(
@@ -170,47 +201,208 @@ function fakeBookings() {
     },
     async transition(id, { to, changedBy, decide }) {
       const row = rows.get(id);
-      // Sama dengan repository asli: rentang start_time + quantity jam yang tumpang tindih.
-      const range = (b) => {
-        const start = Number(b.start_time.slice(0, 2)) * 60 + Number(b.start_time.slice(3, 5));
-        return [start, start + Number(b.quantity) * 60];
-      };
-      const hasScheduleConflict = async () =>
-        [...rows.values()].some(
-          (other) =>
-            other.id !== id &&
-            other.provider_id === row.provider_id &&
-            other.scheduled_date === row.scheduled_date &&
-            ['accepted', 'in_progress'].includes(other.status) &&
-            range(other)[0] < range(row)[1] &&
-            range(other)[1] > range(row)[0],
-        );
-      const { changes = {}, reason = null } = await decide({ ...row }, { hasScheduleConflict });
+      const snapshot = { ...row, history: [...row.history] };
+      const {
+        changes = {},
+        reason = null,
+        effects,
+      } = await decide({ ...row }, { connection: null });
       const role = [customer, otherCustomer, providerUser, otherProviderUser].find(
         (u) => u.id === changedBy,
       ).role;
-      row.history.push({ from_status: row.status, to_status: to, changed_by_role: role, reason });
+
       Object.assign(row, changes, { status: to });
+      if (to !== snapshot.status) {
+        row.history.push({
+          from_status: snapshot.status,
+          to_status: to,
+          changed_by_role: role,
+          reason,
+        });
+      }
+      if (effects) {
+        try {
+          await effects(null, { ...snapshot });
+        } catch (error) {
+          // Rollback bila efek samping di dalam transaksi gagal.
+          rows.set(id, snapshot);
+          throw error;
+        }
+      }
       return withHistory(row);
     },
   };
 }
 
-function fakePaymentAccounts() {
-  const byProvider = new Map();
+function fakePayments() {
+  const rows = [];
   return {
-    byProvider,
-    async listByProvider(providerId) {
-      return byProvider.get(providerId) ?? [];
+    rows,
+    async createPending({ bookingId, gateway, invoiceId, amount, payUrl, expiresAt }) {
+      const row = {
+        id: randomUUID(),
+        booking_id: bookingId,
+        gateway,
+        gateway_invoice_id: invoiceId,
+        amount,
+        status: 'pending',
+        pay_url: payUrl,
+        expires_at: expiresAt,
+        paid_at: null,
+        refunded_at: null,
+      };
+      rows.push(row);
+      return { ...row };
+    },
+    async findReusable(bookingId, now) {
+      for (let i = rows.length - 1; i >= 0; i -= 1) {
+        const row = rows[i];
+        if (
+          row.booking_id === bookingId &&
+          row.status === 'pending' &&
+          new Date(row.expires_at) > now
+        ) {
+          return { ...row };
+        }
+      }
+      return null;
+    },
+    async listPendingForUpdate(_conn, bookingId) {
+      return rows
+        .filter((row) => row.booking_id === bookingId && row.status === 'pending')
+        .map((row) => ({ ...row }));
+    },
+    async findSucceededForUpdate(_conn, bookingId) {
+      for (let i = rows.length - 1; i >= 0; i -= 1) {
+        const row = rows[i];
+        if (row.booking_id === bookingId && row.status === 'succeeded') {
+          return { ...row };
+        }
+      }
+      return null;
+    },
+    async setStatus(_conn, paymentId, { from, to, at }) {
+      const row = rows.find((item) => item.id === paymentId && item.status === from);
+      if (!row) return false;
+      row.status = to;
+      if (to === 'succeeded') row.paid_at = at;
+      if (to === 'refunded') row.refunded_at = at;
+      return true;
     },
   };
 }
 
+function fakeLedger() {
+  const entries = [];
+  return {
+    entries,
+    async insertCompletion(
+      _conn,
+      { providerId, bookingId, priceTotal, commissionAmount, availableAt },
+    ) {
+      entries.push(
+        {
+          providerId,
+          bookingId,
+          type: 'earning',
+          amount: Number(priceTotal),
+          availableAt,
+          dedupeKey: `${bookingId}:earning`,
+        },
+        {
+          providerId,
+          bookingId,
+          type: 'commission',
+          amount: -Number(commissionAmount),
+          availableAt,
+          dedupeKey: `${bookingId}:commission`,
+        },
+      );
+    },
+  };
+}
+
+function fakeGateway() {
+  const calls = { createInvoice: [], expireInvoice: [], refund: [] };
+  const gw = {
+    calls,
+    failRefund: false,
+    async createInvoice(args) {
+      calls.createInvoice.push(args);
+      const invoiceId = `inv_${calls.createInvoice.length}`;
+      return { invoiceId, payUrl: `http://localhost:5000/mock-gateway/pay/${invoiceId}` };
+    },
+    async expireInvoice(invoiceId) {
+      calls.expireInvoice.push(invoiceId);
+      return true;
+    },
+    async refund(args) {
+      if (gw.failRefund) throw new Error('Gateway refund gagal');
+      calls.refund.push(args);
+      return { refundId: `rf_${calls.refund.length}` };
+    },
+  };
+  return gw;
+}
+
+function markPaid(bookings, id, { payments, at = NOW } = {}) {
+  const row = bookings.rows.get(id);
+  const from = row.status;
+  row.status = 'paid';
+  row.paid_at = at;
+  row.was_paid = 1;
+  row.history.push({
+    from_status: from,
+    to_status: 'paid',
+    changed_by_role: 'system',
+    reason: null,
+  });
+  if (payments) {
+    const pending = payments.rows.find((p) => p.booking_id === id && p.status === 'pending');
+    if (pending) {
+      pending.status = 'succeeded';
+      pending.paid_at = at;
+    } else {
+      payments.rows.push({
+        id: randomUUID(),
+        booking_id: id,
+        gateway: 'mock',
+        gateway_invoice_id: `inv_paid_${id.slice(0, 8)}`,
+        amount: row.price_total,
+        status: 'succeeded',
+        pay_url: 'http://localhost:5000/mock-gateway/pay/inv_paid',
+        expires_at: row.payment_due_at,
+        paid_at: at,
+        refunded_at: null,
+      });
+    }
+  }
+}
+
 function setup() {
+  let currentNow = NOW;
   const bookings = fakeBookings();
-  const paymentAccounts = fakePaymentAccounts();
-  const app = createApp({ bookings, paymentAccounts, users: fakeUsers(), now: () => NOW });
-  return { app, bookings, paymentAccounts };
+  const payments = fakePayments();
+  const ledger = fakeLedger();
+  const gateway = fakeGateway();
+  const app = createApp({
+    bookings,
+    payments,
+    ledger,
+    gateway,
+    users: fakeUsers(),
+    now: () => currentNow,
+  });
+  return {
+    app,
+    bookings,
+    payments,
+    ledger,
+    gateway,
+    setNow: (date) => {
+      currentNow = date;
+    },
+  };
 }
 
 const fixedBody = {
@@ -218,6 +410,17 @@ const fixedBody = {
   scheduled_date: MONDAY,
   start_time: '11:00',
   service_mode: 'at_provider',
+};
+
+const atCustomerBody = {
+  service_id: SERVICES.fixed.id,
+  scheduled_date: MONDAY,
+  start_time: '11:00',
+  service_mode: 'at_customer',
+  location_area: 'Bekasi Timur',
+  location_address: 'Jl. Melati No. 10',
+  location_lat: -6.238321,
+  location_lng: 106.975612,
 };
 
 async function createBooking(app, body = fixedBody, user = customer) {
@@ -229,7 +432,7 @@ async function createBooking(app, body = fixedBody, user = customer) {
   return res.body.data;
 }
 
-const act = (app, user, id, name, body = {}, method = 'put') =>
+const act = (app, user, id, name, body = {}, method = 'post') =>
   request(app)
     [method](`/api/v1/bookings/${id}/${name}`)
     .set('Authorization', bearer(user))
@@ -241,35 +444,36 @@ test('helper: nama singkat dan tanggal WIB', () => {
   assert.equal(todayInJakarta(new Date('2026-11-01T18:00:00Z')), '2026-11-02');
 });
 
-test('B1 customer membuat booking requested dengan snapshot harga dan riwayat', async () => {
+test('B1 membuat pesanan pending_payment dengan harga, komisi 10%, dan batas bayar 30 menit', async () => {
   const { app } = setup();
-
   const booking = await createBooking(app, {
-    service_id: SERVICES.hourly.id,
+    ...fixedBody,
+    service_id: SERVICES.premium.id,
     scheduled_date: NEXT_MONDAY,
     start_time: '12:30',
-    service_mode: 'at_customer',
-    quantity: 3,
-    location_area: 'Bekasi Timur, Kota Bekasi',
-    location_address: 'Jl. Melati No. 10',
-    location_lat: -6.24,
-    location_lng: 106.98,
-    customer_note: 'Rumah pagar hijau.',
   });
 
-  assert.equal(booking.status, 'requested');
-  assert.equal(booking.pricing_type_snapshot, 'hourly');
-  assert.equal(booking.unit_price_snapshot, 40000);
-  assert.equal(booking.quantity, 3);
-  assert.equal(booking.estimated_total, 120000);
-  assert.equal(booking.location.address, 'Jl. Melati No. 10', 'customer melihat alamatnya sendiri');
-  assert.equal(booking.provider.phone, null);
-  assert.equal(booking.provider.photo_url, 'https://res.cloudinary.com/djc/image/upload/deni.webp');
-  assert.equal(booking.provider.photo_alt, 'Foto Deni');
+  assert.equal(booking.status, 'pending_payment');
+  assert.equal(booking.price.total, 150000);
+  assert.equal(booking.price.commission, null, 'komisi disembunyikan untuk customer');
+  assert.equal(booking.price.net, null);
+  assert.equal(
+    new Date(booking.payment.due_at).toISOString(),
+    new Date(NOW.getTime() + 30 * 60000).toISOString(),
+  );
+  assert.deepEqual(booking.allowed_actions, ['pay', 'cancel']);
   assert.deepEqual(
     booking.history.map((h) => [h.from_status, h.to_status]),
-    [[null, 'requested']],
+    [[null, 'pending_payment']],
   );
+
+  // Penyedia melihat komisi 10% dan pendapatan bersih.
+  const asProvider = await request(app)
+    .get(`/api/v1/bookings/${booking.id}`)
+    .set('Authorization', bearer(providerUser));
+  assert.equal(asProvider.body.data.price.total, 150000);
+  assert.equal(asProvider.body.data.price.commission, 15000);
+  assert.equal(asProvider.body.data.price.net, 135000);
 });
 
 test('B1 validasi: tanggal lampau, di luar jam, mode tidak tersedia, jam minimum, lokasi', async () => {
@@ -319,7 +523,6 @@ test('B1 validasi: tanggal lampau, di luar jam, mode tidak tersedia, jam minimum
 
 test('B1 hari ini: jam yang sudah lewat (WIB) ditolak, jam berikutnya boleh', async () => {
   const { app } = setup();
-  // NOW = Senin 10.00 WIB; slot 08:00–16:00 masih buka, tetapi 09:30 sudah lewat.
   const late = await request(app)
     .post('/api/v1/bookings')
     .set('Authorization', bearer(customer))
@@ -350,7 +553,7 @@ test('B1 hanya customer aktif: provider 403, customer suspended 403, tanpa login
 test('B2/B3 akses: pemilik melihat, pihak lain 404, admin boleh melihat', async () => {
   const { app } = setup();
   const booking = await createBooking(app);
-  await createBooking(app, fixedBody, otherCustomer);
+  await createBooking(app, { ...fixedBody, start_time: '13:00' }, otherCustomer);
 
   const mine = await request(app).get('/api/v1/bookings').set('Authorization', bearer(customer));
   assert.equal(mine.body.data.length, 1);
@@ -363,7 +566,7 @@ test('B2/B3 akses: pemilik melihat, pihak lain 404, admin boleh melihat', async 
   assert.equal(forProvider.body.data[0].customer.name, 'Budi S.', 'provider melihat nama singkat');
 
   const filtered = await request(app)
-    .get('/api/v1/bookings?status=accepted,completed')
+    .get('/api/v1/bookings?status=paid,completed')
     .set('Authorization', bearer(providerUser));
   assert.equal(filtered.body.data.length, 0);
 
@@ -394,109 +597,6 @@ test('B2/B3 akses: pemilik melihat, pihak lain 404, admin boleh melihat', async 
   );
 });
 
-test('alur lengkap requested → accepted → in_progress → completed tercatat di riwayat', async () => {
-  const { app } = setup();
-  const booking = await createBooking(app);
-
-  assert.equal((await act(app, providerUser, booking.id, 'accept')).body.data.status, 'accepted');
-  assert.equal(
-    (await act(app, providerUser, booking.id, 'start', {}, 'post')).body.data.status,
-    'in_progress',
-  );
-  const done = await act(app, providerUser, booking.id, 'complete');
-  assert.equal(done.status, 200);
-  assert.equal(done.body.data.status, 'completed');
-  assert.equal(done.body.data.final_total, 50000, 'fixed: final_total = estimated_total');
-
-  const detail = await request(app)
-    .get(`/api/v1/bookings/${booking.id}`)
-    .set('Authorization', bearer(customer));
-  assert.deepEqual(
-    detail.body.data.history.map((h) => `${h.from_status}->${h.to_status}:${h.changed_by_role}`),
-    [
-      'null->requested:customer',
-      'requested->accepted:provider',
-      'accepted->in_progress:provider',
-      'in_progress->completed:provider',
-    ],
-  );
-});
-
-test('state machine: lompat status ditolak 409 INVALID_TRANSITION', async () => {
-  const { app } = setup();
-  const booking = await createBooking(app);
-
-  for (const name of ['start', 'complete']) {
-    const res = await act(app, providerUser, booking.id, name);
-    assert.equal(res.status, 409);
-    assert.equal(res.body.error.code, 'INVALID_TRANSITION');
-  }
-  await act(app, providerUser, booking.id, 'accept');
-  assert.equal((await act(app, providerUser, booking.id, 'accept')).status, 409);
-  assert.equal(
-    (await act(app, providerUser, booking.id, 'reject', { reason: 'Kapasitas penuh hari itu' }))
-      .status,
-    409,
-  );
-});
-
-test('accept ditolak 409 jika jadwalnya tumpang tindih dengan pesanan yang sudah diterima', async () => {
-  const { app } = setup();
-  const first = await createBooking(app);
-  const second = await createBooking(app, fixedBody, otherCustomer);
-  const otherTime = await createBooking(app, { ...fixedBody, start_time: '13:00' });
-  // Per jam 13:30 selama 2 jam menabrak blok 13:00–14:00; 14:00 pas setelahnya boleh.
-  const hourly = {
-    service_id: SERVICES.hourly.id,
-    scheduled_date: MONDAY,
-    service_mode: 'at_customer',
-    quantity: 2,
-    location_area: 'Bekasi Timur',
-    location_address: 'Jl. Melati No. 10',
-    location_lat: -6.24,
-    location_lng: 106.98,
-  };
-  const overlapping = await createBooking(app, { ...hourly, start_time: '13:30' }, otherCustomer);
-  const adjacent = await createBooking(app, { ...hourly, start_time: '14:00' });
-
-  assert.equal((await act(app, providerUser, first.id, 'accept')).status, 200);
-  const clash = await act(app, providerUser, second.id, 'accept');
-  assert.equal(clash.status, 409);
-  assert.equal(clash.body.error.code, 'CONFLICT');
-  assert.equal((await act(app, providerUser, otherTime.id, 'accept')).status, 200);
-  assert.equal((await act(app, providerUser, overlapping.id, 'accept')).status, 409);
-  assert.equal((await act(app, providerUser, adjacent.id, 'accept')).status, 200);
-
-  // Setelah pesanan pertama dibatalkan, jadwal itu kosong lagi.
-  await act(app, customer, first.id, 'cancel');
-  assert.equal((await act(app, providerUser, second.id, 'accept')).status, 200);
-});
-
-test('B1 menolak pesanan dobel dari customer yang sama dan jam yang sudah diterima', async () => {
-  const { app } = setup();
-  const post = (body, user = customer) =>
-    request(app).post('/api/v1/bookings').set('Authorization', bearer(user)).send(body);
-
-  const first = await createBooking(app);
-  const dobel = await post(fixedBody);
-  assert.equal(dobel.status, 409);
-  assert.equal(dobel.body.error.code, 'CONFLICT');
-  assert.match(dobel.body.error.message, /sudah punya pesanan aktif/);
-
-  // Customer lain masih boleh mengajukan jam yang sama selama belum ada yang diterima.
-  const second = await createBooking(app, fixedBody, otherCustomer);
-  assert.equal((await act(app, providerUser, second.id, 'accept')).status, 200);
-
-  // Setelah jam itu diterima penyedia, pesanan baru yang menabraknya ditolak.
-  await act(app, customer, first.id, 'cancel');
-  const taken = await post({ ...fixedBody, start_time: '11:30' });
-  assert.equal(taken.status, 409);
-  assert.match(taken.body.error.message, /sudah terisi/);
-
-  // Jam yang tidak bertabrakan tetap boleh.
-  assert.equal((await post({ ...fixedBody, start_time: '12:00' })).status, 201);
-});
-
 test('B1 tanggal pesanan maksimal 90 hari ke depan', async () => {
   const { app } = setup();
   const post = (date) =>
@@ -505,7 +605,6 @@ test('B1 tanggal pesanan maksimal 90 hari ke depan', async () => {
       .set('Authorization', bearer(customer))
       .send({ ...fixedBody, scheduled_date: date });
 
-  // NOW = Senin 2 Nov 2026; batasnya 31 Jan 2027 (Minggu, provider tutup).
   assert.equal((await post('2027-01-30')).status, 201);
   const far = await post('2027-02-01');
   assert.equal(far.status, 400);
@@ -537,126 +636,8 @@ test('B3 detail pesanan membawa kategori layanan dan rating penyedia', async () 
   assert.equal(res.body.data.provider.rating_count, 2);
 });
 
-test('reject wajib alasan minimal 10 karakter dan tersimpan sebagai status_reason', async () => {
-  const { app } = setup();
-  const booking = await createBooking(app);
-
-  assert.equal((await act(app, providerUser, booking.id, 'reject')).status, 400);
-  assert.equal(
-    (await act(app, providerUser, booking.id, 'reject', { reason: 'Penuh' })).status,
-    400,
-  );
-
-  const res = await act(app, providerUser, booking.id, 'reject', {
-    reason: 'Kapasitas penuh di jam tersebut',
-  });
-  assert.equal(res.status, 200);
-  assert.equal(res.body.data.status, 'rejected');
-  assert.equal(res.body.data.status_reason, 'Kapasitas penuh di jam tersebut');
-  assert.equal(res.body.data.history.at(-1).reason, 'Kapasitas penuh di jam tersebut');
-});
-
-test('start hanya pada atau setelah tanggal jadwal (WIB)', async () => {
-  const { app } = setup();
-  const booking = await createBooking(app, { ...fixedBody, scheduled_date: NEXT_MONDAY });
-  await act(app, providerUser, booking.id, 'accept');
-
-  const res = await act(app, providerUser, booking.id, 'start');
-  assert.equal(res.status, 400);
-  assert.match(res.body.error.message, /tanggal jadwal/);
-});
-
-test('complete: hourly wajib actual_quantity, starting_from wajib final_total ≥ harga awal', async () => {
-  const { app } = setup();
-  const toInProgress = async (body) => {
-    const booking = await createBooking(app, body);
-    await act(app, providerUser, booking.id, 'accept');
-    await act(app, providerUser, booking.id, 'start');
-    return booking;
-  };
-
-  const hourly = await toInProgress({
-    service_id: SERVICES.hourly.id,
-    scheduled_date: MONDAY,
-    start_time: '11:00',
-    service_mode: 'at_customer',
-    quantity: 2,
-    location_area: 'Bekasi Timur',
-    location_address: 'Jl. Melati No. 10',
-    location_lat: -6.24,
-    location_lng: 106.98,
-  });
-  assert.equal((await act(app, providerUser, hourly.id, 'complete')).status, 400);
-  const hourlyDone = await act(app, providerUser, hourly.id, 'complete', { actual_quantity: 2.5 });
-  assert.equal(hourlyDone.body.data.actual_quantity, 2.5);
-  assert.equal(hourlyDone.body.data.final_total, 100000);
-
-  const from = await toInProgress({ ...fixedBody, service_id: SERVICES.from.id });
-  assert.equal((await act(app, providerUser, from.id, 'complete')).status, 400);
-  const tooLow = await act(app, providerUser, from.id, 'complete', { final_total: 50000 });
-  assert.equal(tooLow.status, 400);
-  assert.equal(tooLow.body.error.details[0].field, 'final_total');
-  const fromDone = await act(app, providerUser, from.id, 'complete', { final_total: 110000 });
-  assert.equal(fromDone.body.data.final_total, 110000);
-});
-
-test('cancel: customer dari requested/accepted; provider hanya dari accepted dengan alasan', async () => {
-  const { app } = setup();
-
-  const first = await createBooking(app);
-  const byCustomer = await act(app, customer, first.id, 'cancel');
-  assert.equal(byCustomer.status, 200);
-  assert.equal(byCustomer.body.data.cancelled_by, 'customer');
-
-  const second = await createBooking(app);
-  assert.equal(
-    (await act(app, providerUser, second.id, 'cancel', { reason: 'Ada keperluan mendadak' }))
-      .status,
-    409,
-  );
-  await act(app, providerUser, second.id, 'accept');
-  assert.equal((await act(app, providerUser, second.id, 'cancel')).status, 400);
-  const byProvider = await act(app, providerUser, second.id, 'cancel', {
-    reason: 'Ada keperluan mendadak',
-  });
-  assert.equal(byProvider.status, 200);
-  assert.equal(byProvider.body.data.cancelled_by, 'provider');
-  assert.equal(byProvider.body.data.status_reason, 'Ada keperluan mendadak');
-
-  const third = await createBooking(app);
-  await act(app, providerUser, third.id, 'accept');
-  await act(app, providerUser, third.id, 'start');
-  assert.equal(
-    (await act(app, customer, third.id, 'cancel')).status,
-    409,
-    'in_progress tidak bisa dibatalkan',
-  );
-});
-
-test('peran salah: customer tidak bisa accept (403), provider lain dan admin tidak bisa mengubah', async () => {
-  const { app } = setup();
-  const booking = await createBooking(app);
-
-  const res = await act(app, customer, booking.id, 'accept');
-  assert.equal(res.status, 403);
-  assert.equal(res.body.error.code, 'FORBIDDEN');
-  assert.equal((await act(app, otherProviderUser, booking.id, 'accept')).status, 404);
-  assert.equal((await act(app, admin, booking.id, 'accept')).status, 403);
-});
-
-const atCustomerBody = {
-  service_id: SERVICES.fixed.id,
-  scheduled_date: MONDAY,
-  start_time: '11:00',
-  service_mode: 'at_customer',
-  location_area: 'Bekasi Timur',
-  location_address: 'Jl. Melati No. 10',
-  location_lat: -6.238321,
-  location_lng: 106.975612,
-};
-
-test('B1 layanan di lokasi customer wajib titik pin; penyedia dapat link navigasi setelah diterima', async () => {
-  const { app } = setup();
+test('B1 layanan di lokasi customer wajib titik pin; penyedia dapat link navigasi setelah dibayar', async () => {
+  const { app, bookings } = setup();
   const noPin = await request(app)
     .post('/api/v1/bookings')
     .set('Authorization', bearer(customer))
@@ -668,7 +649,8 @@ test('B1 layanan di lokasi customer wajib titik pin; penyedia dapat link navigas
   const view = (user) =>
     request(app).get(`/api/v1/bookings/${booking.id}`).set('Authorization', bearer(user));
   assert.equal((await view(providerUser)).body.data.location.navigation_url, null);
-  assert.equal((await act(app, providerUser, booking.id, 'accept')).status, 200);
+
+  markPaid(bookings, booking.id);
   assert.equal(
     (await view(providerUser)).body.data.location.navigation_url,
     'https://www.google.com/maps/dir/?api=1&destination=-6.238321,106.975612',
@@ -676,73 +658,260 @@ test('B1 layanan di lokasi customer wajib titik pin; penyedia dapat link navigas
   assert.equal((await view(customer)).body.data.location.navigation_url, null);
 });
 
-test('pembayaran: default COD; transfer/QRIS hanya jika penyedia punya tujuan pembayarannya', async () => {
-  const { app, paymentAccounts } = setup();
-  const cod = await createBooking(app);
-  assert.deepEqual(cod.payment, { method: 'cod', status: 'unpaid', paid_at: null, accounts: null });
+test('pay: membuat tagihan sekali, memakai ulang tagihan yang masih berlaku, dan memvalidasi return_url', async () => {
+  const { app, gateway } = setup();
+  const booking = await createBooking(app);
 
-  const post = (body) =>
-    request(app).post('/api/v1/bookings').set('Authorization', bearer(customer)).send(body);
-  for (const method of ['transfer', 'qris']) {
-    const res = await post({ ...fixedBody, start_time: '13:00', payment_method: method });
-    assert.equal(res.status, 400, method);
-    assert.equal(res.body.error.details[0].field, 'payment_method');
-  }
-  assert.equal((await post({ ...fixedBody, payment_method: 'gopay' })).status, 400);
-
-  const bank = {
-    id: randomUUID(),
-    type: 'bank',
-    provider_name: 'BCA',
-    account_number: '1234567890',
-    account_holder: 'Deni',
-    qris_image_url: null,
-    created_at: NOW,
-  };
-  const qris = {
-    id: randomUUID(),
-    type: 'qris',
-    provider_name: 'QRIS',
-    account_number: null,
-    account_holder: null,
-    qris_image_url: 'https://res.cloudinary.com/demo/image/upload/qris.webp',
-    created_at: NOW,
-  };
-  paymentAccounts.byProvider.set(PROVIDER_ID, [qris, bank]);
-  const transfer = await createBooking(app, {
-    ...fixedBody,
-    start_time: '13:00',
-    payment_method: 'transfer',
+  // return_url di luar frontendUrl ditolak 400.
+  const badReturn = await act(app, customer, booking.id, 'pay', {
+    return_url: 'https://situs-lain.example/hack',
   });
-  assert.equal(transfer.payment.method, 'transfer');
+  assert.equal(badReturn.status, 400);
+  assert.equal(badReturn.body.error.details[0].field, 'return_url');
 
-  const view = (user) =>
-    request(app).get(`/api/v1/bookings/${transfer.id}`).set('Authorization', bearer(user));
-  // Rekening baru terlihat oleh customer setelah pesanan diterima, dan hanya yang cocok.
-  assert.equal((await view(customer)).body.data.payment.accounts, null);
-  await act(app, providerUser, transfer.id, 'accept');
-  const opened = (await view(customer)).body.data.payment.accounts;
-  assert.deepEqual(
-    opened.map((a) => [a.type, a.account_number]),
-    [['bank', '1234567890']],
+  const first = await act(app, customer, booking.id, 'pay', {});
+  assert.equal(first.status, 200, JSON.stringify(first.body));
+  assert.equal(gateway.calls.createInvoice.length, 1);
+  assert.equal(
+    gateway.calls.createInvoice[0].returnUrl,
+    `${env.app.frontendUrl}/bookings/${booking.code}/pembayaran`,
   );
-  assert.equal((await view(providerUser)).body.data.payment.accounts, null);
+  assert.equal(first.body.data.pay_url, 'http://localhost:5000/mock-gateway/pay/inv_1');
+  assert.equal(first.body.data.booking.payment.pay_url, first.body.data.pay_url);
+
+  // Memanggil pay lagi memakai ulang tagihan yang masih berlaku.
+  const second = await act(app, customer, booking.id, 'pay', {
+    return_url: `${env.app.frontendUrl}/custom`,
+  });
+  assert.equal(second.status, 200);
+  assert.equal(gateway.calls.createInvoice.length, 1);
+  assert.equal(second.body.data.pay_url, first.body.data.pay_url);
+
+  // GET detail oleh customer saat pending_payment ikut membawa pay_url.
+  const detail = await request(app)
+    .get(`/api/v1/bookings/${booking.id}`)
+    .set('Authorization', bearer(customer));
+  assert.equal(detail.body.data.payment.pay_url, first.body.data.pay_url);
 });
 
-test('P1 confirm-payment: hanya penyedia, sejak diterima, sekali saja', async () => {
+test('pay: 409 bila bukan pending_payment atau batas bayar lewat; provider 403; pelanggan lain 404', async () => {
+  const { app, bookings, setNow } = setup();
+  const booking = await createBooking(app);
+
+  assert.equal((await act(app, providerUser, booking.id, 'pay')).status, 403);
+  assert.equal((await act(app, otherCustomer, booking.id, 'pay')).status, 404);
+
+  // Lewati batas waktu 30 menit → 409 PAYMENT_EXPIRED.
+  setNow(new Date(NOW.getTime() + 31 * 60000));
+  const expired = await act(app, customer, booking.id, 'pay');
+  assert.equal(expired.status, 409);
+  assert.equal(expired.body.error.code, 'PAYMENT_EXPIRED');
+
+  // Sudah paid → 409 INVALID_TRANSITION.
+  setNow(NOW);
+  markPaid(bookings, booking.id);
+  const alreadyPaid = await act(app, customer, booking.id, 'pay');
+  assert.equal(alreadyPaid.status, 409);
+  assert.equal(alreadyPaid.body.error.code, 'INVALID_TRANSITION');
+});
+
+test('bentrok jadwal: pesanan pending yang masih berlaku memegang jam, yang sudah lewat batas tidak', async () => {
+  const { app, setNow } = setup();
+  const post = (body, user = customer) =>
+    request(app).post('/api/v1/bookings').set('Authorization', bearer(user)).send(body);
+
+  await createBooking(app, { ...fixedBody, scheduled_date: NEXT_MONDAY, start_time: '11:00' });
+
+  // Masih dalam jendela 30 menit: customer sama maupun orang lain ditolak 409.
+  const sameCustomer = await post(
+    { ...fixedBody, scheduled_date: NEXT_MONDAY, start_time: '11:00' },
+    customer,
+  );
+  assert.equal(sameCustomer.status, 409);
+  assert.match(sameCustomer.body.error.message, /sudah punya pesanan aktif/);
+
+  const otherBlocked = await post(
+    { ...fixedBody, scheduled_date: NEXT_MONDAY, start_time: '11:30' },
+    otherCustomer,
+  );
+  assert.equal(otherBlocked.status, 409);
+  assert.match(otherBlocked.body.error.message, /sudah terisi/);
+
+  // Setelah melewati batas bayar 30 menit, jadwal dilepas dan bisa dipesan lagi.
+  setNow(new Date(NOW.getTime() + 31 * 60000));
+  const afterExpiry = await post(
+    { ...fixedBody, scheduled_date: NEXT_MONDAY, start_time: '11:00' },
+    otherCustomer,
+  );
+  assert.equal(afterExpiry.status, 201, JSON.stringify(afterExpiry.body));
+});
+
+test('alur paid → in_progress → ditandai selesai → konfirmasi → completed dengan 2 baris pendapatan', async () => {
+  const { app, bookings, ledger, setNow } = setup();
+  const booking = await createBooking(app, { ...fixedBody, service_id: SERVICES.premium.id });
+  markPaid(bookings, booking.id);
+
+  // start hanya pada/setelah tanggal jadwal (MONDAY === NOW)
+  const started = await act(app, providerUser, booking.id, 'start');
+  assert.equal(started.status, 200);
+  assert.equal(started.body.data.status, 'in_progress');
+  assert.deepEqual(started.body.data.allowed_actions, ['finish', 'cancel']);
+
+  // finish pada +1 jam
+  const finishTime = new Date(NOW.getTime() + 3600000);
+  setNow(finishTime);
+  const finished = await act(app, providerUser, booking.id, 'finish');
+  assert.equal(finished.status, 200);
+  assert.equal(finished.body.data.status, 'in_progress');
+  assert.equal(
+    new Date(finished.body.data.provider_done_at).toISOString(),
+    finishTime.toISOString(),
+  );
+  assert.equal(
+    new Date(finished.body.data.confirm_due_at).toISOString(),
+    new Date(finishTime.getTime() + 24 * 3600000).toISOString(),
+  );
+  assert.deepEqual(finished.body.data.allowed_actions, []);
+
+  // confirm pada +2 jam
+  const confirmTime = new Date(NOW.getTime() + 2 * 3600000);
+  setNow(confirmTime);
+  const confirmed = await act(app, customer, booking.id, 'confirm');
+  assert.equal(confirmed.status, 200, JSON.stringify(confirmed.body));
+  assert.equal(confirmed.body.data.status, 'completed');
+  assert.equal(confirmed.body.data.final_total, 150000);
+  assert.equal(new Date(confirmed.body.data.completed_at).toISOString(), confirmTime.toISOString());
+
+  // 2 baris pendapatan dengan availableAt = confirmTime + 3 hari.
+  assert.equal(ledger.entries.length, 2);
+  const expectedAvailable = new Date(confirmTime.getTime() + 3 * 86400000).toISOString();
+  assert.equal(ledger.entries[0].type, 'earning');
+  assert.equal(ledger.entries[0].amount, 150000);
+  assert.equal(ledger.entries[0].availableAt.toISOString(), expectedAvailable);
+  assert.equal(ledger.entries[1].type, 'commission');
+  assert.equal(ledger.entries[1].amount, -15000);
+  assert.equal(ledger.entries[1].availableAt.toISOString(), expectedAvailable);
+
+  // Riwayat tidak menambah baris baru saat finish (status tetap in_progress).
+  assert.deepEqual(
+    confirmed.body.data.history.map((h) => `${h.from_status}->${h.to_status}`),
+    [
+      'null->pending_payment',
+      'pending_payment->paid',
+      'paid->in_progress',
+      'in_progress->completed',
+    ],
+  );
+});
+
+test('start hanya pada atau setelah tanggal jadwal (WIB)', async () => {
+  const { app, bookings } = setup();
+  const booking = await createBooking(app, { ...fixedBody, scheduled_date: NEXT_MONDAY });
+  markPaid(bookings, booking.id);
+
+  const res = await act(app, providerUser, booking.id, 'start');
+  assert.equal(res.status, 400);
+  assert.match(res.body.error.message, /tanggal jadwal/);
+});
+
+test('finish/confirm: urutan dan peran yang salah ditolak', async () => {
+  const { app, bookings } = setup();
+  const booking = await createBooking(app);
+
+  // Belum paid → start/finish/confirm ditolak 409.
+  assert.equal((await act(app, providerUser, booking.id, 'start')).status, 409);
+  assert.equal((await act(app, providerUser, booking.id, 'finish')).status, 409);
+  assert.equal((await act(app, customer, booking.id, 'confirm')).status, 409);
+
+  markPaid(bookings, booking.id);
+  // Customer tidak bisa start/finish (403); admin tidak bisa mengubah (403).
+  assert.equal((await act(app, customer, booking.id, 'start')).status, 403);
+  assert.equal((await act(app, admin, booking.id, 'start')).status, 403);
+  assert.equal((await act(app, customer, booking.id, 'finish')).status, 403);
+
+  await act(app, providerUser, booking.id, 'start');
+  // Belum ditandai selesai → confirm ditolak 409.
+  assert.equal((await act(app, customer, booking.id, 'confirm')).status, 409);
+
+  await act(app, providerUser, booking.id, 'finish');
+  // Finish kedua kali ditolak 409.
+  const doubleFinish = await act(app, providerUser, booking.id, 'finish');
+  assert.equal(doubleFinish.status, 409);
+  assert.equal(doubleFinish.body.error.code, 'INVALID_TRANSITION');
+
+  // Provider tidak bisa confirm (403).
+  const providerConfirm = await act(app, providerUser, booking.id, 'confirm');
+  assert.equal(providerConfirm.status, 403);
+});
+
+test('cancel: pending_payment → cancelled dan tagihan dikedaluwarsakan; paid → refunded lewat gateway', async () => {
+  const { app, bookings, payments, gateway } = setup();
+
+  // pending_payment dengan tagihan pending → cancelled & expireInvoice dipanggil.
+  const pendingBooking = await createBooking(app);
+  await act(app, customer, pendingBooking.id, 'pay');
+  const cancelled = await act(app, customer, pendingBooking.id, 'cancel');
+  assert.equal(cancelled.status, 200, JSON.stringify(cancelled.body));
+  assert.equal(cancelled.body.data.status, 'cancelled');
+  assert.equal(cancelled.body.data.cancelled_by, 'customer');
+  assert.equal(gateway.calls.expireInvoice.length, 1);
+  assert.equal(payments.rows[0].status, 'expired');
+
+  // paid → refunded lewat gateway & payment menjadi refunded.
+  const paidBooking = await createBooking(app, { ...fixedBody, start_time: '13:00' });
+  await act(app, customer, paidBooking.id, 'pay');
+  markPaid(bookings, paidBooking.id, { payments });
+  const refunded = await act(app, customer, paidBooking.id, 'cancel');
+  assert.equal(refunded.status, 200, JSON.stringify(refunded.body));
+  assert.equal(refunded.body.data.status, 'refunded');
+  assert.equal(refunded.body.data.cancelled_by, 'customer');
+  assert.ok(refunded.body.data.payment.refunded_at);
+  assert.equal(gateway.calls.refund.length, 1);
+  assert.equal(gateway.calls.refund[0].amount, 50000);
+  const paymentRow = payments.rows.find((p) => p.booking_id === paidBooking.id);
+  assert.equal(paymentRow.status, 'refunded');
+});
+
+test('cancel: provider wajib alasan; tidak bisa setelah menandai selesai; refund gateway gagal → 502 dan status tetap', async () => {
+  const { app, bookings, payments, gateway } = setup();
+  const booking = await createBooking(app);
+  markPaid(bookings, booking.id, { payments });
+
+  // Provider batal tanpa alasan atau alasan < 10 karakter → 400.
+  assert.equal((await act(app, providerUser, booking.id, 'cancel')).status, 400);
+  assert.equal(
+    (await act(app, providerUser, booking.id, 'cancel', { reason: 'Singkat' })).status,
+    400,
+  );
+
+  // Gateway gagal refund → 502 GATEWAY_ERROR dan status booking tetap paid.
+  gateway.failRefund = true;
+  const failed = await act(app, providerUser, booking.id, 'cancel', {
+    reason: 'Ada keperluan mendadak sekali',
+  });
+  assert.equal(failed.status, 502);
+  assert.equal(failed.body.error.code, 'GATEWAY_ERROR');
+  assert.equal(bookings.rows.get(booking.id).status, 'paid');
+  gateway.failRefund = false;
+
+  // Setelah mulai dan ditandai selesai, provider tidak bisa membatalkan lagi (409).
+  await act(app, providerUser, booking.id, 'start');
+  await act(app, providerUser, booking.id, 'finish');
+  const afterFinish = await act(app, providerUser, booking.id, 'cancel', {
+    reason: 'Sudah terlanjur selesai tapi batal',
+  });
+  assert.equal(afterFinish.status, 409);
+  assert.equal(afterFinish.body.error.code, 'INVALID_TRANSITION');
+});
+
+test('endpoint lama accept/reject/complete/confirm-payment sudah tidak ada (404)', async () => {
   const { app } = setup();
   const booking = await createBooking(app);
-  const confirm = (user) => act(app, user, booking.id, 'confirm-payment', {}, 'post');
 
-  assert.equal((await confirm(providerUser)).status, 409, 'requested belum bisa');
-  await act(app, providerUser, booking.id, 'accept');
-  assert.equal((await confirm(customer)).status, 403);
-  assert.equal((await confirm(otherProviderUser)).status, 404);
-
-  const paid = await confirm(providerUser);
-  assert.equal(paid.status, 200, JSON.stringify(paid.body));
-  assert.equal(paid.body.data.payment.status, 'paid');
-  assert.ok(paid.body.data.payment.paid_at);
-  assert.equal(paid.body.data.status, 'accepted', 'status pesanan tidak berubah');
-  assert.equal((await confirm(providerUser)).status, 409);
+  for (const name of ['accept', 'reject', 'complete', 'confirm-payment']) {
+    const postRes = await act(app, providerUser, booking.id, name, {}, 'post');
+    assert.equal(postRes.status, 404, `POST ${name}`);
+    const putRes = await act(app, providerUser, booking.id, name, {}, 'put');
+    assert.equal(putRes.status, 404, `PUT ${name}`);
+  }
 });

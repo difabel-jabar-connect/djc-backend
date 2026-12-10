@@ -10,7 +10,8 @@ const COLUMNS = `b.id, b.code, b.status, b.customer_id, b.provider_id, b.service
   b.scheduled_date, b.start_time, b.service_mode, b.location_area, b.location_address,
   b.location_lat, b.location_lng, b.customer_note, b.pricing_type_snapshot,
   b.unit_price_snapshot, b.quantity, b.estimated_total, b.actual_quantity, b.final_total,
-  b.payment_method, b.payment_status, b.paid_at,
+  b.price_total, b.commission_amount, b.payment_due_at, b.paid_at,
+  b.provider_done_at, b.confirm_due_at, b.completed_at, b.refunded_at,
   b.cancelled_by, b.status_reason, b.created_at, b.updated_at,
   sv.title AS service_title,
   c.id AS category_id, c.name AS category_name, c.slug AS category_slug,
@@ -21,7 +22,7 @@ const COLUMNS = `b.id, b.code, b.status, b.customer_id, b.provider_id, b.service
   p.address_detail AS provider_address_detail, pu.phone AS provider_phone,
   cu.full_name AS customer_full_name, cu.phone AS customer_phone,
   EXISTS (SELECT 1 FROM booking_status_history h
-          WHERE h.booking_id = b.id AND h.to_status = 'accepted') AS was_accepted,
+          WHERE h.booking_id = b.id AND h.to_status = 'paid') AS was_paid,
   EXISTS (SELECT 1 FROM reviews r WHERE r.booking_id = b.id) AS has_review`;
 
 const FROM = `FROM bookings b
@@ -98,20 +99,60 @@ async function inTransaction(fn) {
   }
 }
 
-/** Membuat booking `requested` dan baris pertama riwayat status dalam satu transaksi. */
-async function create(booking, { changedBy }) {
+/**
+ * Cek bentrok jadwal di dalam transaksi create: pesanan yang memegang jadwal adalah
+ * `paid`, `in_progress`, atau `pending_payment` dengan `payment_due_at > now`.
+ */
+async function conflictFor(conn, { customerId, providerId, date, startSec, endSec, now }) {
+  const [rows] = await conn.query(
+    `SELECT customer_id FROM bookings
+     WHERE provider_id = ? AND scheduled_date = ?
+       AND (
+         status IN ('paid', 'in_progress')
+         OR (status = 'pending_payment' AND payment_due_at > ?)
+       )
+       AND TIME_TO_SEC(start_time) < ?
+       AND TIME_TO_SEC(start_time) + quantity * 3600 > ?`,
+    [providerId, date, now, endSec, startSec],
+  );
+  if (rows.some((row) => row.customer_id === customerId)) return 'customer';
+  if (rows.length > 0) return 'provider';
+  return null;
+}
+
+/** Membuat booking `pending_payment` setelah mengunci provider dan memeriksa bentrok jadwal. */
+async function create(booking, { changedBy, now }) {
   const id = randomUUID();
+  const [hours, minutes] = String(booking.startTime).split(':').map(Number);
+  const startSec = hours * 3600 + minutes * 60;
+  const endSec = startSec + Number(booking.quantity) * 3600;
+
   await inTransaction(async (connection) => {
+    await connection.query('SELECT id FROM provider_profiles WHERE id = ? FOR UPDATE', [
+      booking.providerId,
+    ]);
+    const conflict = await conflictFor(connection, {
+      customerId: booking.customerId,
+      providerId: booking.providerId,
+      date: booking.scheduledDate,
+      startSec,
+      endSec,
+      now,
+    });
+    if (conflict) {
+      throw Object.assign(new Error('Jadwal bentrok.'), { code: 'SLOT_CONFLICT', conflict });
+    }
+
     // Kode unik dibuat acak; bentrok (sangat jarang) dicoba ulang.
     for (let attempt = 0; ; attempt += 1) {
       try {
         await connection.query(
           `INSERT INTO bookings
-             (id, code, customer_id, provider_id, service_id, scheduled_date, start_time,
+             (id, code, status, customer_id, provider_id, service_id, scheduled_date, start_time,
               service_mode, location_area, location_address, location_lat, location_lng,
               customer_note, pricing_type_snapshot, unit_price_snapshot, quantity, estimated_total,
-              payment_method)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+              price_total, commission_amount, payment_due_at)
+           VALUES (?, ?, 'pending_payment', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           [
             id,
             generateCode(),
@@ -130,7 +171,9 @@ async function create(booking, { changedBy }) {
             booking.unitPrice,
             booking.quantity,
             booking.estimatedTotal,
-            booking.paymentMethod ?? 'cod',
+            booking.priceTotal,
+            booking.commissionAmount,
+            booking.paymentDueAt,
           ],
         );
         break;
@@ -147,7 +190,7 @@ async function create(booking, { changedBy }) {
     await insertHistory(connection, {
       bookingId: id,
       from: null,
-      to: 'requested',
+      to: 'pending_payment',
       changedBy,
       reason: null,
     });
@@ -166,27 +209,6 @@ async function findById(id) {
     [id],
   );
   return { ...rows[0], history };
-}
-
-/**
- * Cek bentrok sebelum booking dibuat, dalam rentang [startSec, endSec) di tanggal yang sama:
- * - `customer`: customer ini sudah punya booking aktif (requested/accepted/in_progress)
- *   ke provider yang sama di jam yang tumpang tindih (mis. klik pesan dua kali);
- * - `provider`: jam itu sudah dipakai booking provider yang diterima atau sedang berjalan.
- * Mengembalikan 'customer', 'provider', atau null.
- */
-async function findCreateConflict({ customerId, providerId, date, startSec, endSec }) {
-  const [rows] = await db.getPool().query(
-    `SELECT customer_id, status FROM bookings
-     WHERE provider_id = ? AND scheduled_date = ?
-       AND status IN ('requested', 'accepted', 'in_progress')
-       AND TIME_TO_SEC(start_time) < ?
-       AND TIME_TO_SEC(start_time) + quantity * 3600 > ?`,
-    [providerId, date, endSec, startSec],
-  );
-  if (rows.some((row) => row.customer_id === customerId)) return 'customer';
-  if (rows.some((row) => row.status !== 'requested')) return 'provider';
-  return null;
 }
 
 /**
@@ -222,43 +244,20 @@ async function list({ customerId, providerId, statuses, page, limit }) {
 
 /**
  * Mengubah status booking dalam transaksi: mengunci baris, memanggil
- * `decide(current, { hasScheduleConflict })` untuk validasi dan perubahan kolom, lalu
- * menulis riwayat. `decide` boleh melempar error
- * (mis. INVALID_TRANSITION) supaya validasi memakai status terbaru, bukan yang dibaca
- * sebelum transaksi.
+ * `decide(current, { connection })` untuk validasi dan perubahan kolom, memperbarui booking,
+ * menulis riwayat bila status berubah, lalu menjalankan `effects` masih di dalam transaksi.
  */
 async function transition(id, { to, changedBy, decide }) {
   await inTransaction(async (connection) => {
     const [rows] = await connection.query(
-      `SELECT id, status, pricing_type_snapshot, unit_price_snapshot, estimated_total,
-              scheduled_date, start_time, quantity, provider_id
+      `SELECT id, code, status, customer_id, provider_id, scheduled_date, start_time, quantity,
+              pricing_type_snapshot, unit_price_snapshot, estimated_total, price_total,
+              commission_amount, payment_due_at, provider_done_at, confirm_due_at
        FROM bookings WHERE id = ? FOR UPDATE`,
       [id],
     );
     const current = rows[0];
-    // Dipanggil `decide` saat menerima pesanan. Baris provider dikunci dulu supaya dua
-    // penerimaan bersamaan untuk provider yang sama berjalan bergantian, bukan saling lolos.
-    const hasScheduleConflict = async () => {
-      await connection.query('SELECT id FROM provider_profiles WHERE id = ? FOR UPDATE', [
-        current.provider_id,
-      ]);
-      // Rentang waktu = start_time + quantity jam (non-hourly selalu quantity 1), dihitung
-      // dalam detik supaya batas yang pas bersambung (09:00–11:00 lalu 11:00) tidak bentrok.
-      const [hours, minutes] = String(current.start_time).split(':').map(Number);
-      const start = hours * 3600 + minutes * 60;
-      const end = start + Number(current.quantity) * 3600;
-      const [conflicts] = await connection.query(
-        `SELECT id FROM bookings
-         WHERE provider_id = ? AND scheduled_date = ? AND id <> ?
-           AND status IN ('accepted', 'in_progress')
-           AND TIME_TO_SEC(start_time) < ?
-           AND TIME_TO_SEC(start_time) + quantity * 3600 > ?
-         LIMIT 1`,
-        [current.provider_id, current.scheduled_date, id, end, start],
-      );
-      return conflicts.length > 0;
-    };
-    const { changes = {}, reason = null } = await decide(current, { hasScheduleConflict });
+    const { changes = {}, reason = null, effects } = await decide(current, { connection });
     const sets = ['status = ?'];
     const values = [to];
     for (const [column, value] of Object.entries(changes)) {
@@ -266,7 +265,18 @@ async function transition(id, { to, changedBy, decide }) {
       values.push(value);
     }
     await connection.query(`UPDATE bookings SET ${sets.join(', ')} WHERE id = ?`, [...values, id]);
-    await insertHistory(connection, { bookingId: id, from: current.status, to, changedBy, reason });
+    if (to !== current.status) {
+      await insertHistory(connection, {
+        bookingId: id,
+        from: current.status,
+        to,
+        changedBy,
+        reason,
+      });
+    }
+    if (effects) {
+      await effects(connection, current);
+    }
   });
   return findById(id);
 }
@@ -276,7 +286,7 @@ async function transition(id, { to, changedBy, decide }) {
  * (DEC-TIMEOUT): status `cancelled`, `cancelled_by = system`, alasan diisi, dan satu baris
  * riwayat (changed_by NULL = sistem) per booking. Kandidat dibaca tanpa kunci, lalu tiap
  * booking dibatalkan di transaksinya sendiri dengan kunci PK + SKIP LOCKED (QA-02 R-13):
- * booking yang sedang diterima provider dilewati dan dicek lagi di putaran berikutnya, dan
+ * booking yang sedang diproses dilewati dan dicek lagi di putaran berikutnya, dan
  * satu kegagalan tidak membatalkan booking lain. Mengembalikan id booking yang dibatalkan.
  */
 async function cancelExpiredRequested({ createdBefore, reason }) {
@@ -318,22 +328,7 @@ async function cancelExpiredRequested({ createdBefore, reason }) {
   return ids;
 }
 
-/**
- * Menandai pembayaran lunas (P1). Dicek ulang di UPDATE supaya dua konfirmasi bersamaan
- * tidak sama-sama berhasil. Mengembalikan booking terbaru, atau null jika tidak berubah.
- */
-async function markPaid(id) {
-  const [result] = await db.getPool().query(
-    `UPDATE bookings SET payment_status = 'paid', paid_at = CURRENT_TIMESTAMP(6)
-     WHERE id = ? AND payment_status = 'unpaid'
-       AND status IN ('accepted', 'in_progress', 'completed')`,
-    [id],
-  );
-  return result.affectedRows > 0 ? findById(id) : null;
-}
-
 module.exports = {
-  markPaid,
   findBookableService,
   listSlotsForDay,
   findProviderProfileId,
@@ -342,5 +337,4 @@ module.exports = {
   list,
   transition,
   cancelExpiredRequested,
-  findCreateConflict,
 };

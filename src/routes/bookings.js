@@ -1,22 +1,32 @@
 const express = require('express');
 const { z } = require('zod');
+const env = require('../config/env');
 const { requireAuth, requireRole, requireActiveUser } = require('../middlewares/auth');
 const { ApiError, sendSuccess } = require('../utils/response');
 const { validate } = require('../utils/validate');
 
-const STATUSES = ['requested', 'accepted', 'in_progress', 'completed', 'rejected', 'cancelled'];
+const STATUSES = [
+  'pending_payment',
+  'paid',
+  'in_progress',
+  'completed',
+  'expired',
+  'cancelled',
+  'refunded',
+];
 // Batas pemesanan ke depan, supaya jadwal tidak dipesan bertahun-tahun sebelumnya.
 const MAX_DAYS_AHEAD = 90;
 const TIME_PATTERN = /^([01]\d|2[0-3]):[0-5]\d$/;
 const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 
 const STATUS_LABELS = {
-  requested: 'menunggu konfirmasi',
-  accepted: 'diterima',
+  pending_payment: 'menunggu pembayaran',
+  paid: 'dibayar',
   in_progress: 'sedang dikerjakan',
   completed: 'selesai',
-  rejected: 'ditolak',
+  expired: 'kedaluwarsa',
   cancelled: 'dibatalkan',
+  refunded: 'dikembalikan dananya',
 };
 
 /** Tanggal hari ini di WIB (jadwal booking memakai waktu lokal Jawa Barat). */
@@ -43,20 +53,20 @@ const dayOfWeek = (date) => new Date(`${date}T00:00:00Z`).getUTCDay();
 const toMinutes = (time) => Number(time.slice(0, 2)) * 60 + Number(time.slice(3, 5));
 const toNumber = (value) => (value === null || value === undefined ? null : Number(value));
 
-/** "Budi Santoso" → "Budi S." (customer belum dikenal provider sebelum booking diterima). */
+/** "Budi Santoso" → "Budi S." (customer belum dikenal provider sebelum pesanan dibayar). */
 function shortName(fullName) {
   const words = String(fullName).trim().split(/\s+/);
   return words.length > 1 ? `${words[0]} ${words.at(-1)[0].toUpperCase()}.` : words[0];
 }
 
-// Kontak dan alamat lawan transaksi hanya terbuka selama layanan berjalan (BE-07,
-// access matrix api-contract.md bagian 7). Selesai, ditolak, atau dibatalkan → dikunci lagi.
-const CONTACT_OPEN = new Set(['accepted', 'in_progress']);
+// Kontak dan alamat lawan transaksi hanya terbuka selama layanan berjalan (BE-07).
+// Selesai, kedaluwarsa, dibatalkan, atau direfund → dikunci lagi.
+const CONTACT_OPEN = new Set(['paid', 'in_progress']);
 
 /**
  * Apa yang boleh dilihat `viewer` (customer/provider pemilik booking, atau admin) dari
  * data privat booking ini. Data milik sendiri selalu terlihat oleh pemiliknya; data lawan
- * transaksi hanya saat status `accepted`/`in_progress`. Admin tidak melihat kontak atau
+ * transaksi hanya saat status `paid`/`in_progress`. Admin tidak melihat kontak atau
  * alamat sama sekali (default paling aman; moderasi tidak butuh data itu).
  */
 function contactAccess(row, viewer) {
@@ -68,9 +78,9 @@ function contactAccess(row, viewer) {
     providerAddress: row.service_mode === 'at_provider' && (isProvider || (isCustomer && open)),
     customerPhone: isCustomer || (isProvider && open),
     customerLocation: isCustomer || (isProvider && open),
-    // Nama lengkap customer untuk provider: setelah diterima, dan tetap terlihat setelah
-    // selesai/dibatalkan jika pesanan pernah diterima. Saat `requested`: nama depan + inisial.
-    customerFullName: !isProvider || open || Boolean(row.was_accepted),
+    // Nama lengkap customer untuk provider: setelah dibayar, dan tetap terlihat setelah
+    // selesai/dibatalkan/direfund jika pesanan pernah dibayar. Saat `pending_payment`: nama singkat.
+    customerFullName: !isProvider || open || Boolean(row.was_paid),
   };
 }
 
@@ -82,18 +92,56 @@ function navigationUrl(lat, lng) {
   return `https://www.google.com/maps/dir/?api=1&destination=${lat},${lng}`;
 }
 
-// Jenis tujuan pembayaran yang cocok untuk tiap metode non-tunai.
-const ACCOUNT_TYPES_FOR = { transfer: ['bank', 'ewallet'], qris: ['qris'] };
+/** Aksi yang boleh dilakukan `viewer` pada status booking saat ini (docs/payment-flow.md §8). */
+function allowedActions(row, viewer, currentNow) {
+  const actions = [];
+  if (viewer === 'customer') {
+    if (
+      row.status === 'pending_payment' &&
+      row.payment_due_at &&
+      new Date(row.payment_due_at) > currentNow
+    ) {
+      actions.push('pay');
+    }
+    if (row.status === 'pending_payment' || row.status === 'paid') {
+      actions.push('cancel');
+    }
+    if (row.status === 'in_progress' && row.provider_done_at) {
+      actions.push('confirm');
+    }
+    if (row.status === 'completed' && !row.has_review) {
+      actions.push('review');
+    }
+  } else if (viewer === 'provider') {
+    if (row.status === 'paid' && todayInJakarta(currentNow) >= dateOnly(row.scheduled_date)) {
+      actions.push('start');
+    }
+    if (row.status === 'in_progress' && !row.provider_done_at) {
+      actions.push('finish');
+    }
+    if (row.status === 'paid' || (row.status === 'in_progress' && !row.provider_done_at)) {
+      actions.push('cancel');
+    }
+  } else if (viewer === 'admin') {
+    if (row.status === 'completed') {
+      actions.push('refund');
+    }
+  }
+  return actions;
+}
 
 /**
  * Bentuk booking untuk respons (B2/B3). Field privat diisi atau dikosongkan (`null`)
- * menurut contactAccess(), dipakai sama untuk daftar maupun detail. `paymentAccounts`
- * (tujuan transfer/QRIS penyedia) hanya diisi di detail untuk pelanggan saat kontak terbuka.
+ * menurut contactAccess(), dipakai sama untuk daftar maupun detail.
  */
-function toBooking(row, viewer, { paymentAccounts } = {}) {
+function toBooking(row, viewer, { now = new Date(), payUrl } = {}) {
   const access = contactAccess(row, viewer);
   const lat = access.customerLocation ? toNumber(row.location_lat) : null;
   const lng = access.customerLocation ? toNumber(row.location_lng) : null;
+  const priceTotal = Number(row.price_total ?? row.estimated_total ?? 0);
+  const commissionAmount = Number(row.commission_amount ?? 0);
+  const showCommission = viewer === 'provider' || viewer === 'admin';
+
   const booking = {
     id: row.id,
     code: row.code,
@@ -141,14 +189,23 @@ function toBooking(row, viewer, { paymentAccounts } = {}) {
     estimated_total: Number(row.estimated_total),
     actual_quantity: toNumber(row.actual_quantity),
     final_total: toNumber(row.final_total),
-    payment: {
-      method: row.payment_method ?? 'cod',
-      status: row.payment_status ?? 'unpaid',
-      paid_at: row.paid_at ?? null,
-      accounts: paymentAccounts ?? null,
+    price: {
+      total: priceTotal,
+      commission: showCommission ? commissionAmount : null,
+      net: showCommission ? priceTotal - commissionAmount : null,
     },
+    payment: {
+      due_at: row.payment_due_at ?? null,
+      paid_at: row.paid_at ?? null,
+      refunded_at: row.refunded_at ?? null,
+      pay_url: payUrl ?? null,
+    },
+    provider_done_at: row.provider_done_at ?? null,
+    confirm_due_at: row.confirm_due_at ?? null,
+    completed_at: row.completed_at ?? null,
     cancelled_by: row.cancelled_by,
     status_reason: row.status_reason,
+    allowed_actions: allowedActions(row, viewer, now),
     // Customer pemilik bisa memberi satu ulasan setelah pesanan selesai (R1, BE-08).
     can_review: viewer === 'customer' && row.status === 'completed' && !row.has_review,
     created_at: row.created_at,
@@ -206,10 +263,6 @@ const createSchema = z
     location_lat: z.number('Latitude harus berupa angka.').min(-90).max(90).optional(),
     location_lng: z.number('Longitude harus berupa angka.').min(-180).max(180).optional(),
     customer_note: z.string().trim().max(500, 'Catatan maksimal 500 karakter.').optional(),
-    // Tanpa payment gateway: tunai di tempat, atau transfer/QRIS langsung ke penyedia.
-    payment_method: z
-      .enum(['cod', 'transfer', 'qris'], 'Metode pembayaran: cod, transfer, atau qris.')
-      .optional(),
   })
   .superRefine((data, ctx) => {
     if (data.service_mode === 'at_customer') {
@@ -236,6 +289,13 @@ const createSchema = z
     }
   });
 
+const paySchema = z.object({
+  return_url: z
+    .url('URL kembali tidak valid.')
+    .max(500, 'URL kembali maksimal 500 karakter.')
+    .optional(),
+});
+
 const listSchema = z.object({
   status: z
     .preprocess(
@@ -259,7 +319,6 @@ function invalidTransition(current, action) {
   );
 }
 
-/** B1–B3 dan transisi status S1–S5 (BE-06). Auto-cancel 24 jam ada di BE-08. */
 const reviewSchema = z.object({
   rating: z
     .number('Rating wajib diisi.')
@@ -279,8 +338,11 @@ function createBookingsRouter({
   bookings,
   reviews,
   users,
-  paymentAccounts,
+  payments,
+  ledger,
+  gateway,
   now = () => new Date(),
+  config = env,
 }) {
   const router = express.Router();
   router.use(requireAuth, requireActiveUser({ users }));
@@ -302,6 +364,7 @@ function createBookingsRouter({
 
   // B1 POST /bookings
   router.post('/', requireRole('customer'), async (req, res) => {
+    const at = now();
     const body = validate(createSchema, req.body);
     const service = await bookings.findBookableService(body.service_id);
     if (!service) throw new ApiError(404, 'NOT_FOUND', 'Layanan tidak ditemukan.');
@@ -309,12 +372,11 @@ function createBookingsRouter({
     const fieldError = (field, message) =>
       new ApiError(400, 'VALIDATION_ERROR', 'Data yang dikirim belum valid.', [{ field, message }]);
 
-    const current = now();
-    const today = todayInJakarta(current);
+    const today = todayInJakarta(at);
     if (body.scheduled_date < today) {
       throw fieldError('scheduled_date', 'Tanggal pesanan tidak boleh di masa lalu.');
     }
-    if (body.scheduled_date === today && body.start_time < timeInJakarta(current)) {
+    if (body.scheduled_date === today && body.start_time < timeInJakarta(at)) {
       throw fieldError('start_time', 'Jam yang dipilih sudah lewat.');
     }
     const lastDay = new Date(`${today}T00:00:00Z`);
@@ -358,70 +420,113 @@ function createBookingsRouter({
       );
     }
 
-    const conflict = await bookings.findCreateConflict({
-      customerId: req.auth.userId,
-      providerId: service.provider_id,
-      date: body.scheduled_date,
-      startSec: start * 60,
-      endSec: (start + quantity * 60) * 60,
-    });
-    if (conflict === 'customer') {
-      throw new ApiError(
-        409,
-        'CONFLICT',
-        'Anda sudah punya pesanan aktif ke penyedia ini di jam yang sama.',
-      );
-    }
-    if (conflict === 'provider') {
-      throw new ApiError(
-        409,
-        'CONFLICT',
-        'Jam ini sudah terisi pesanan lain. Silakan pilih jam lain.',
-      );
-    }
-
-    // Transfer/QRIS hanya bisa dipilih jika penyedia sudah mengisi tujuan pembayarannya.
-    const paymentMethod = body.payment_method ?? 'cod';
-    if (paymentMethod !== 'cod') {
-      const accounts = await paymentAccounts.listByProvider(service.provider_id);
-      if (!accounts.some((account) => ACCOUNT_TYPES_FOR[paymentMethod].includes(account.type))) {
-        throw fieldError(
-          'payment_method',
-          paymentMethod === 'qris'
-            ? 'Penyedia jasa ini belum menyediakan QRIS. Pilih bayar di tempat.'
-            : 'Penyedia jasa ini belum menyediakan rekening transfer. Pilih bayar di tempat.',
-        );
-      }
-    }
-
     const atCustomer = body.service_mode === 'at_customer';
     const unitPrice = Number(service.price_amount);
-    const booking = await bookings.create(
-      {
-        customerId: req.auth.userId,
-        providerId: service.provider_id,
-        serviceId: service.id,
-        scheduledDate: body.scheduled_date,
-        startTime: body.start_time,
-        serviceMode: body.service_mode,
-        locationArea: atCustomer ? body.location_area : null,
-        locationAddress: atCustomer ? body.location_address : null,
-        locationLat: atCustomer ? (body.location_lat ?? null) : null,
-        locationLng: atCustomer ? (body.location_lng ?? null) : null,
-        customerNote: body.customer_note || null,
-        pricingType: service.pricing_type,
-        unitPrice,
-        quantity,
-        estimatedTotal: Math.round(unitPrice * quantity),
-        paymentMethod,
-      },
-      { changedBy: req.auth.userId },
-    );
-    return sendSuccess(res, toBooking(booking, 'customer'), { status: 201 });
+    const priceTotal = Math.round(unitPrice * quantity);
+    const commissionAmount = Math.round((priceTotal * config.payments.commissionBp) / 10000);
+    const paymentDueAt = new Date(at.getTime() + config.payments.paymentWindowMinutes * 60000);
+
+    let booking;
+    try {
+      booking = await bookings.create(
+        {
+          customerId: req.auth.userId,
+          providerId: service.provider_id,
+          serviceId: service.id,
+          scheduledDate: body.scheduled_date,
+          startTime: body.start_time,
+          serviceMode: body.service_mode,
+          locationArea: atCustomer ? body.location_area : null,
+          locationAddress: atCustomer ? body.location_address : null,
+          locationLat: atCustomer ? (body.location_lat ?? null) : null,
+          locationLng: atCustomer ? (body.location_lng ?? null) : null,
+          customerNote: body.customer_note || null,
+          pricingType: service.pricing_type,
+          unitPrice,
+          quantity,
+          estimatedTotal: priceTotal,
+          priceTotal,
+          commissionAmount,
+          paymentDueAt,
+        },
+        { changedBy: req.auth.userId, now: at },
+      );
+    } catch (error) {
+      if (error.code === 'SLOT_CONFLICT') {
+        if (error.conflict === 'customer') {
+          throw new ApiError(
+            409,
+            'CONFLICT',
+            'Anda sudah punya pesanan aktif ke penyedia ini di jam yang sama.',
+          );
+        }
+        throw new ApiError(
+          409,
+          'CONFLICT',
+          'Jam ini sudah terisi pesanan lain. Silakan pilih jam lain.',
+        );
+      }
+      throw error;
+    }
+    return sendSuccess(res, toBooking(booking, 'customer', { now: at }), { status: 201 });
+  });
+
+  // POST /bookings/:id/pay — buat atau pakai ulang tagihan pembayaran di gateway
+  router.post('/:id/pay', requireRole('customer'), async (req, res) => {
+    const at = now();
+    const { row } = await loadForViewer(req);
+    if (row.status !== 'pending_payment') {
+      throw invalidTransition(row.status, 'dibayar');
+    }
+    if (!row.payment_due_at || new Date(row.payment_due_at) <= at) {
+      throw new ApiError(
+        409,
+        'PAYMENT_EXPIRED',
+        'Batas waktu pembayaran sudah lewat. Silakan pesan ulang.',
+      );
+    }
+
+    const body = validate(paySchema, req.body);
+    // Harus tepat origin frontend atau path di bawahnya ("https://app.test.evil" tidak lolos).
+    const frontendUrl = config.app.frontendUrl;
+    const sameApp = (url) => url === frontendUrl || url.startsWith(`${frontendUrl}/`);
+    if (body.return_url !== undefined && !sameApp(body.return_url)) {
+      throw new ApiError(400, 'VALIDATION_ERROR', 'Data yang dikirim belum valid.', [
+        { field: 'return_url', message: 'URL kembali harus mengarah ke aplikasi ini.' },
+      ]);
+    }
+    const returnUrl =
+      body.return_url ?? `${config.app.frontendUrl}/bookings/${row.code}/pembayaran`;
+
+    let payment = await payments.findReusable(row.id, at);
+    if (!payment) {
+      const amount = Number(row.price_total);
+      const { invoiceId, payUrl } = await gateway.createInvoice({
+        reference: row.code,
+        amount,
+        expiresAt: row.payment_due_at,
+        returnUrl,
+      });
+      payment = await payments.createPending({
+        bookingId: row.id,
+        gateway: config.payments.gateway,
+        invoiceId,
+        amount,
+        payUrl,
+        expiresAt: row.payment_due_at,
+      });
+    }
+
+    return sendSuccess(res, {
+      pay_url: payment.pay_url,
+      expires_at: payment.expires_at,
+      booking: toBooking(row, 'customer', { now: at, payUrl: payment.pay_url }),
+    });
   });
 
   // B2 GET /bookings
   router.get('/', requireRole('customer', 'provider'), async (req, res) => {
+    const at = now();
     const query = validate(listSchema, req.query);
     const page = query.page ?? 1;
     const limit = query.limit ?? 12;
@@ -436,73 +541,22 @@ function createBookingsRouter({
     const { items, total } = await bookings.list({ ...owner, statuses: query.status, page, limit });
     return sendSuccess(
       res,
-      items.map((row) => toBooking(row, req.auth.role)),
+      items.map((row) => toBooking(row, req.auth.role, { now: at })),
       { meta: { page, limit, total_items: total, total_pages: Math.ceil(total / limit) } },
     );
   });
 
   // B3 GET /bookings/:id
   router.get('/:id', async (req, res) => {
+    const at = now();
     const { row, viewer } = await loadForViewer(req);
-    return sendSuccess(res, toBooking(row, viewer, await accountsFor(row, viewer)));
+    let payUrl = null;
+    if (viewer === 'customer' && row.status === 'pending_payment') {
+      const pending = await payments.findReusable(row.id, at);
+      payUrl = pending?.pay_url ?? null;
+    }
+    return sendSuccess(res, toBooking(row, viewer, { now: at, payUrl }));
   });
-
-  /**
-   * Tujuan transfer/QRIS penyedia untuk pelanggan pemilik pesanan non-tunai yang belum lunas,
-   * hanya saat pesanan diterima/berjalan (sama dengan aturan buka-tutup kontak).
-   */
-  async function accountsFor(row, viewer) {
-    const method = row.payment_method ?? 'cod';
-    if (
-      viewer !== 'customer' ||
-      method === 'cod' ||
-      row.payment_status === 'paid' ||
-      !CONTACT_OPEN.has(row.status)
-    ) {
-      return {};
-    }
-    const accounts = await paymentAccounts.listByProvider(row.provider_id);
-    return {
-      paymentAccounts: accounts
-        .filter((account) => ACCOUNT_TYPES_FOR[method].includes(account.type))
-        .map(({ id, type, provider_name, account_number, account_holder, qris_image_url }) => ({
-          id,
-          type,
-          provider_name,
-          account_number,
-          account_holder,
-          qris_image_url,
-        })),
-    };
-  }
-
-  // P1 POST /bookings/:id/confirm-payment: penyedia menandai pembayaran sudah diterima
-  // (tunai, transfer, atau QRIS). Bisa sejak pesanan diterima sampai sesudah selesai.
-  const confirmPayment = async (req, res) => {
-    const { row, viewer } = await loadForViewer(req);
-    if (viewer !== 'provider') {
-      throw new ApiError(
-        403,
-        'FORBIDDEN',
-        'Hanya penyedia jasa yang bisa mengonfirmasi pembayaran.',
-      );
-    }
-    if (!['accepted', 'in_progress', 'completed'].includes(row.status)) {
-      throw new ApiError(
-        409,
-        'INVALID_TRANSITION',
-        `Pembayaran pesanan yang ${STATUS_LABELS[row.status]} tidak bisa dikonfirmasi.`,
-      );
-    }
-    const alreadyPaid = () =>
-      new ApiError(409, 'CONFLICT', 'Pembayaran pesanan ini sudah dikonfirmasi.');
-    if (row.payment_status === 'paid') throw alreadyPaid();
-    const updated = await bookings.markPaid(row.id);
-    if (!updated) throw alreadyPaid();
-    return sendSuccess(res, toBooking(updated, viewer));
-  };
-  router.post('/:id/confirm-payment', confirmPayment);
-  router.put('/:id/confirm-payment', confirmPayment);
 
   // R1 POST /bookings/:id/reviews (issue #13) dan /bookings/:id/review (api-contract.md)
   const reviewHandler = async (req, res) => {
@@ -540,22 +594,23 @@ function createBookingsRouter({
   router.post('/:id/review', requireRole('customer'), reviewHandler);
 
   /**
-   * Mendaftarkan aksi status di PUT (issue #11) dan POST (api-contract.md bagian 8).
-   * `handle` menerima { viewer, body } dan mengembalikan { to, decide } untuk transition().
+   * Mendaftarkan aksi status di PUT dan POST.
+   * `handle` menerima { viewer, body, row, at } dan mengembalikan { to, decide } untuk transition().
    */
   function action(name, handle) {
     const handler = async (req, res) => {
+      const at = now();
       const { row, viewer } = await loadForViewer(req);
       if (viewer === 'admin') {
         throw new ApiError(403, 'FORBIDDEN', 'Admin tidak bisa mengubah status pesanan di sini.');
       }
-      const { to, decide } = handle({ viewer, body: req.body ?? {}, row });
+      const { to, decide } = handle({ viewer, body: req.body ?? {}, row, at });
       const updated = await bookings.transition(row.id, {
         to,
         changedBy: req.auth.userId,
         decide,
       });
-      return sendSuccess(res, toBooking(updated, viewer));
+      return sendSuccess(res, toBooking(updated, viewer, { now: at }));
     };
     router.put(`/:id/${name}`, handler);
     router.post(`/:id/${name}`, handler);
@@ -570,47 +625,14 @@ function createBookingsRouter({
     if (!allowed.includes(current.status)) throw invalidTransition(current.status, what);
   };
 
-  // S1 accept: requested → accepted, tidak boleh tumpang tindih dengan pesanan lain yang sudah
-  // diterima/berjalan di tanggal yang sama (dicek di transaksi yang sama).
-  action('accept', ({ viewer }) => {
-    providerOnly(viewer, 'menerima');
-    return {
-      to: 'accepted',
-      decide: async (current, { hasScheduleConflict }) => {
-        requireStatus(current, ['requested'], 'diterima');
-        if (await hasScheduleConflict()) {
-          throw new ApiError(
-            409,
-            'CONFLICT',
-            'Jadwal ini bentrok dengan pesanan lain yang sudah Anda terima.',
-          );
-        }
-        return {};
-      },
-    };
-  });
-
-  // S2 reject: requested → rejected, alasan wajib
-  action('reject', ({ viewer, body }) => {
-    providerOnly(viewer, 'menolak');
-    const { reason } = validate(z.object({ reason: reasonSchema(10) }), body);
-    return {
-      to: 'rejected',
-      decide: (current) => {
-        requireStatus(current, ['requested'], 'ditolak');
-        return { changes: { status_reason: reason }, reason };
-      },
-    };
-  });
-
-  // S3 start: accepted → in_progress, mulai paling cepat di tanggal jadwal (WIB)
-  action('start', ({ viewer }) => {
+  // start: paid → in_progress, mulai paling cepat di tanggal jadwal (WIB)
+  action('start', ({ viewer, at }) => {
     providerOnly(viewer, 'memulai');
     return {
       to: 'in_progress',
       decide: (current) => {
-        requireStatus(current, ['accepted'], 'dimulai');
-        if (todayInJakarta(now()) < dateOnly(current.scheduled_date)) {
+        requireStatus(current, ['paid'], 'dimulai');
+        if (todayInJakarta(at) < dateOnly(current.scheduled_date)) {
           throw new ApiError(
             400,
             'VALIDATION_ERROR',
@@ -622,63 +644,58 @@ function createBookingsRouter({
     };
   });
 
-  // S4 complete: in_progress → completed, total akhir menurut tipe harga
-  action('complete', ({ viewer, body }) => {
-    providerOnly(viewer, 'menyelesaikan');
-    const input = validate(
-      z.object({
-        final_total: z.number('Total akhir harus berupa angka.').int().positive().optional(),
-        actual_quantity: z
-          .number('Jumlah jam aktual harus berupa angka.')
-          .positive('Jumlah jam aktual harus lebih dari 0.')
-          .max(999)
-          .refine((value) => Number.isInteger(value * 2), 'Jumlah jam kelipatan 0,5.')
-          .optional(),
-      }),
-      body,
-    );
+  // finish: penyedia menandai pekerjaan selesai (status tetap in_progress, catat batas konfirmasi)
+  action('finish', ({ viewer, at }) => {
+    providerOnly(viewer, 'menandai selesai');
     return {
-      to: 'completed',
+      to: 'in_progress',
       decide: (current) => {
-        requireStatus(current, ['in_progress'], 'diselesaikan');
-        const unitPrice = Number(current.unit_price_snapshot);
-        const fieldError = (field, message) =>
-          new ApiError(400, 'VALIDATION_ERROR', 'Data yang dikirim belum valid.', [
-            { field, message },
-          ]);
-        if (current.pricing_type_snapshot === 'hourly') {
-          if (input.actual_quantity === undefined) {
-            throw fieldError(
-              'actual_quantity',
-              'Jumlah jam aktual wajib diisi untuk layanan per jam.',
-            );
-          }
-          return {
-            changes: {
-              actual_quantity: input.actual_quantity,
-              final_total: Math.round(unitPrice * input.actual_quantity),
-            },
-          };
+        requireStatus(current, ['in_progress'], 'ditandai selesai');
+        if (current.provider_done_at) {
+          throw new ApiError(409, 'INVALID_TRANSITION', 'Pesanan ini sudah ditandai selesai.');
         }
-        if (current.pricing_type_snapshot === 'starting_from') {
-          if (input.final_total === undefined) {
-            throw fieldError('final_total', 'Total akhir wajib diisi untuk harga "mulai dari".');
-          }
-          if (input.final_total < unitPrice) {
-            throw fieldError(
-              'final_total',
-              `Total akhir minimal ${unitPrice} (harga awal layanan).`,
-            );
-          }
-          return { changes: { final_total: input.final_total } };
-        }
-        return { changes: { final_total: Number(current.estimated_total) } };
+        const confirmDueAt = new Date(at.getTime() + config.payments.confirmWindowHours * 3600000);
+        return {
+          changes: { provider_done_at: at, confirm_due_at: confirmDueAt },
+        };
       },
     };
   });
 
-  // S5 cancel: customer dari requested/accepted; provider hanya dari accepted dengan alasan
-  action('cancel', ({ viewer, body }) => {
+  // confirm: pelanggan mengonfirmasi selesai → completed + 2 baris pendapatan (ledger)
+  action('confirm', ({ viewer, at }) => {
+    if (viewer !== 'customer') {
+      throw new ApiError(403, 'FORBIDDEN', 'Hanya pelanggan yang bisa mengonfirmasi pesanan.');
+    }
+    return {
+      to: 'completed',
+      decide: (current) => {
+        requireStatus(current, ['in_progress'], 'dikonfirmasi selesai');
+        if (!current.provider_done_at) {
+          throw new ApiError(
+            409,
+            'INVALID_TRANSITION',
+            'Penyedia jasa belum menandai pesanan ini selesai.',
+          );
+        }
+        const availableAt = new Date(at.getTime() + config.payments.holdDays * 86400000);
+        return {
+          changes: { completed_at: at, final_total: Number(current.price_total) },
+          effects: (connection, cur) =>
+            ledger.insertCompletion(connection, {
+              providerId: cur.provider_id,
+              bookingId: cur.id,
+              priceTotal: Number(cur.price_total),
+              commissionAmount: Number(cur.commission_amount),
+              availableAt,
+            }),
+        };
+      },
+    };
+  });
+
+  // cancel: pending_payment → cancelled (+ kedaluwarsakan tagihan); paid/in_progress → refunded
+  action('cancel', ({ viewer, body, row, at }) => {
     const reason =
       viewer === 'provider'
         ? validate(z.object({ reason: reasonSchema(10) }), body).reason
@@ -690,17 +707,71 @@ function createBookingsRouter({
             }),
             body,
           ).reason;
+
+    const to = row.status === 'pending_payment' ? 'cancelled' : 'refunded';
+
     return {
-      to: 'cancelled',
+      to,
       decide: (current) => {
         requireStatus(
           current,
-          viewer === 'provider' ? ['accepted'] : ['requested', 'accepted'],
+          viewer === 'provider' ? ['paid', 'in_progress'] : ['pending_payment', 'paid'],
           'dibatalkan',
         );
+        if (viewer === 'provider' && current.status === 'in_progress' && current.provider_done_at) {
+          throw new ApiError(
+            409,
+            'INVALID_TRANSITION',
+            'Pesanan yang sudah ditandai selesai tidak bisa dibatalkan.',
+          );
+        }
+
+        if (current.status === 'pending_payment') {
+          if (to !== 'cancelled') throw invalidTransition(current.status, 'dibatalkan');
+          return {
+            changes: { cancelled_by: viewer, status_reason: reason ?? null },
+            reason: reason ?? null,
+            effects: async (connection) => {
+              const pendingPayments = await payments.listPendingForUpdate(connection, current.id);
+              for (const payment of pendingPayments) {
+                await payments.setStatus(connection, payment.id, {
+                  from: 'pending',
+                  to: 'expired',
+                  at,
+                });
+                await gateway.expireInvoice(payment.gateway_invoice_id);
+              }
+            },
+          };
+        }
+
+        if (to !== 'refunded') throw invalidTransition(current.status, 'dibatalkan');
         return {
-          changes: { cancelled_by: viewer, status_reason: reason ?? null },
+          changes: { cancelled_by: viewer, status_reason: reason ?? null, refunded_at: at },
           reason: reason ?? null,
+          effects: async (connection) => {
+            const payment = await payments.findSucceededForUpdate(connection, current.id);
+            if (!payment) {
+              throw new ApiError(
+                409,
+                'PAYMENT_NOT_FOUND',
+                'Data pembayaran pesanan ini tidak ditemukan.',
+              );
+            }
+            try {
+              await gateway.refund({
+                invoiceId: payment.gateway_invoice_id,
+                amount: Number(payment.amount),
+              });
+            } catch {
+              throw new ApiError(502, 'GATEWAY_ERROR', 'Refund gagal diproses. Silakan coba lagi.');
+            }
+            await payments.setStatus(connection, payment.id, {
+              from: 'succeeded',
+              to: 'refunded',
+              at,
+            });
+          },
         };
       },
     };
