@@ -26,6 +26,7 @@ function sign(params, apiSecret) {
 function createCloudinary({
   config = env.cloudinary,
   fetchImpl = (...args) => fetch(...args),
+  retryDelayMs = 500,
 } = {}) {
   const configured = Boolean(config.cloudName && config.apiKey && config.apiSecret);
 
@@ -47,10 +48,16 @@ function createCloudinary({
       signature: sign(params, config.apiSecret),
     });
 
-    const res = await fetchImpl(
-      `https://api.cloudinary.com/v1_1/${encodeURIComponent(config.cloudName)}/image/upload`,
-      { method: 'POST', body },
-    );
+    const url = `https://api.cloudinary.com/v1_1/${encodeURIComponent(config.cloudName)}/image/upload`;
+    // Gangguan jaringan sesaat ("fetch failed") dicoba ulang sekali; respons error dari Cloudinary
+    // (4xx/5xx) tidak diulang karena body yang sama akan ditolak lagi.
+    let res;
+    try {
+      res = await fetchImpl(url, { method: 'POST', body });
+    } catch {
+      await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+      res = await fetchImpl(url, { method: 'POST', body });
+    }
     const result = await res.json().catch(() => ({}));
     if (!res.ok || typeof result.secure_url !== 'string') {
       throw new Error(

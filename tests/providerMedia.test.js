@@ -374,3 +374,41 @@ test('Cloudinary: destroyImage memakai public_id dari URL dan mengabaikan URL la
     sign({ public_id: body.public_id, timestamp: body.timestamp }, 'rahasia'),
   );
 });
+
+test('Cloudinary: gangguan jaringan sesaat dicoba ulang sekali, error respons tidak diulang', async () => {
+  const { createCloudinary } = require('../src/services/cloudinary');
+  const config = { cloudName: 'uji', apiKey: 'k', apiSecret: 's' };
+  let calls = 0;
+  const flaky = createCloudinary({
+    config,
+    retryDelayMs: 0,
+    fetchImpl: async () => {
+      calls += 1;
+      if (calls === 1) throw new TypeError('fetch failed');
+      return {
+        ok: true,
+        json: async () => ({ secure_url: 'https://res.cloudinary.com/uji/x.webp' }),
+      };
+    },
+  });
+  const result = await flaky.uploadImage({
+    dataUri: 'data:image/png;base64,AA==',
+    folder: 'djc/uji',
+  });
+  assert.equal(result.url, 'https://res.cloudinary.com/uji/x.webp');
+  assert.equal(calls, 2);
+
+  let rejectedCalls = 0;
+  const rejecting = createCloudinary({
+    config,
+    retryDelayMs: 0,
+    fetchImpl: async () => {
+      rejectedCalls += 1;
+      return { ok: false, status: 401, json: async () => ({ error: { message: 'Invalid' } }) };
+    },
+  });
+  await assert.rejects(
+    rejecting.uploadImage({ dataUri: 'data:image/png;base64,AA==', folder: 'x' }),
+  );
+  assert.equal(rejectedCalls, 1);
+});
