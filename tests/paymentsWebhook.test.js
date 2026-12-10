@@ -29,7 +29,7 @@ function setup({ processInvoiceEvent } = {}) {
       return { refundId: 'rf_1' };
     },
   };
-  const app = createApp({ payments, gateway, now: () => NOW });
+  const app = createApp({ payments, gateway, payouts: null, now: () => NOW });
   return { app, calls };
 }
 
