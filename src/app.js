@@ -14,6 +14,9 @@ const serviceRepository = require('./repositories/serviceRepository');
 const bookingRepository = require('./repositories/bookingRepository');
 const paymentRepository = require('./repositories/paymentRepository');
 const ledgerRepository = require('./repositories/ledgerRepository');
+const earningsRepository = require('./repositories/earningsRepository');
+const payoutRepository = require('./repositories/payoutRepository');
+const bankAccountRepository = require('./repositories/bankAccountRepository');
 const reviewRepository = require('./repositories/reviewRepository');
 const adminRepository = require('./repositories/adminRepository');
 const chatRepository = require('./repositories/chatRepository');
@@ -23,6 +26,8 @@ const { createCache } = require('./services/cache');
 const { createGoogleOAuth } = require('./services/googleOAuth');
 const { createChatHub } = require('./services/chat');
 const { createClock } = require('./services/clock');
+const { createPayoutService } = require('./services/payouts');
+const { createBankAccountService } = require('./services/bankAccounts');
 const { createRateLimitStore } = require('./services/rateLimitStore');
 const { createTokenBlacklist } = require('./services/tokenBlacklist');
 const { createGateway } = require('./payments/gateway');
@@ -61,6 +66,11 @@ function createApp({
   tokenBlacklist = createTokenBlacklist({ redis }),
   clock = createClock(),
   now = clock.now,
+  earnings = earningsRepository,
+  payouts = payoutRepository,
+  bankAccounts = bankAccountRepository,
+  payoutService = createPayoutService({ payouts, earnings, bankAccounts, gateway, now }),
+  bankAccountService = createBankAccountService({ bankAccounts, users, mailer, now }),
   loginLimit,
   registerLimit,
   resetLimit,
@@ -144,6 +154,11 @@ function createApp({
       bookings,
       payments,
       ledger,
+      earnings,
+      payouts,
+      bankAccounts,
+      payoutService,
+      bankAccountService,
       reviews,
       admin,
       chat,

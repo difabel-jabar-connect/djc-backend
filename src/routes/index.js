@@ -4,6 +4,7 @@ const { createPaymentsWebhookRouter } = require('./paymentsWebhook');
 const createAuthRouter = require('./auth');
 const { createAccountRouter } = require('./account');
 const { createProvidersRouter, createProviderSelfRouter } = require('./providers');
+const { createProviderEarningsRouter } = require('./providerEarnings');
 const { createProviderMediaRouter } = require('./providerMedia');
 const { createProviderServicesRouter } = require('./providerServices');
 const { createCategoriesRouter, createAdminCategoriesRouter } = require('./categories');
@@ -24,6 +25,7 @@ function createApiRouter(deps) {
   router.use('/services', createServicesRouter(deps));
   router.use('/providers', createProvidersRouter(deps));
   router.use('/provider/services', createProviderServicesRouter(deps));
+  router.use('/provider', createProviderEarningsRouter(deps));
   router.use('/provider', createProviderSelfRouter(deps));
   router.use('/provider', createProviderMediaRouter(deps));
   // Chat dipasang sebelum router booking. Cek akun aktif untuk kirim/tandai dibaca ada di

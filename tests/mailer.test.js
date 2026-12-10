@@ -68,3 +68,27 @@ test('tanpa SMTP, mailer tidak memakai transport (tautan hanya ke terminal)', as
 
   assert.equal(transport.sent.length, 0);
 });
+
+test('sendBankOtp: mengirim kode OTP dan subject yang benar serta meng-escape nama di HTML', async () => {
+  const transport = fakeTransport();
+  const mailer = createMailer({ transport, enabled: true });
+
+  await mailer.sendBankOtp({
+    to: 'siti@djc.test',
+    name: '<script>alert(1)</script>',
+    code: '482910',
+    bankName: 'Bank Mandiri',
+    masked: '****1234',
+  });
+
+  assert.equal(transport.sent.length, 1);
+  const message = transport.sent[0];
+  assert.equal(message.to, 'siti@djc.test');
+  assert.equal(message.subject, 'Kode verifikasi rekening Difabel Jabar Connect');
+  assert.ok(message.text.includes('482910'));
+  assert.ok(message.text.includes('10 menit'));
+  assert.ok(message.html.includes('482910'));
+  assert.ok(message.html.includes('Kode verifikasi rekening'));
+  assert.ok(!message.html.includes('<script>'));
+  assert.ok(message.html.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));
+});
