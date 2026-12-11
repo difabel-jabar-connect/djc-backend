@@ -27,6 +27,7 @@ function createDisputeRefund({
     const booking = await bookings.transition(existing.id, {
       to: 'refunded',
       changedBy: adminId,
+      at,
       decide: (current) => {
         if (!current) throw notFound();
         if (current.status !== 'completed') {

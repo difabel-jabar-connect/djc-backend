@@ -19,11 +19,12 @@ async function inTransaction(fn) {
   }
 }
 
-function insertHistory(connection, { bookingId, from, to, changedBy, reason }) {
+function insertHistory(connection, { bookingId, from, to, changedBy, reason, at }) {
   return connection.query(
-    `INSERT INTO booking_status_history (id, booking_id, from_status, to_status, changed_by, reason)
-     VALUES (?, ?, ?, ?, ?, ?)`,
-    [randomUUID(), bookingId, from, to, changedBy, reason],
+    `INSERT INTO booking_status_history
+       (id, booking_id, from_status, to_status, changed_by, reason, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP(6)))`,
+    [randomUUID(), bookingId, from, to, changedBy, reason, at ?? null],
   );
 }
 
@@ -158,6 +159,7 @@ async function processInvoiceEvent({ event, now }) {
                 to: 'paid',
                 changedBy: null,
                 reason: null,
+                at: now,
               });
               result = 'paid';
             } else {
@@ -192,6 +194,7 @@ async function processInvoiceEvent({ event, now }) {
                 to: 'expired',
                 changedBy: null,
                 reason,
+                at: now,
               });
               result = 'expired';
             } else {

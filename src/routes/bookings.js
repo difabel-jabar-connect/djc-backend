@@ -584,6 +584,7 @@ function createBookingsRouter({
         providerId: row.provider_id,
         rating: body.rating,
         comment: body.comment || null,
+        createdAt: now(),
       });
     } catch (error) {
       // Dua ulasan bersamaan untuk booking yang sama: index unik reviews_booking_id_unique.
@@ -611,6 +612,7 @@ function createBookingsRouter({
         to,
         changedBy: req.auth.userId,
         decide,
+        at,
       });
       return sendSuccess(res, toBooking(updated, viewer, { now: at }));
     };

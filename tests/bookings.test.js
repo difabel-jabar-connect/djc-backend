@@ -79,6 +79,7 @@ function fakeUsers() {
 
 function fakeBookings() {
   const rows = new Map();
+  const transitionCalls = [];
   const names = new Map([customer, otherCustomer, suspended].map((u) => [u.id, u.full_name]));
   const owners = new Map([
     [PROVIDER_ID, providerUser.id],
@@ -88,6 +89,7 @@ function fakeBookings() {
 
   return {
     rows,
+    transitionCalls,
     async findBookableService(id) {
       const service = Object.values(SERVICES).find((s) => s.id === id);
       return service ? { ...service, provider_id: PROVIDER_ID } : null;
@@ -174,12 +176,14 @@ function fakeBookings() {
         status_reason: null,
         was_paid: 0,
         has_review: 0,
+        created_at: now,
         history: [
           {
             from_status: null,
             to_status: 'pending_payment',
             changed_by_role: 'customer',
             reason: null,
+            created_at: now,
           },
         ],
         changedBy,
@@ -199,7 +203,8 @@ function fakeBookings() {
       );
       return { items: items.slice((page - 1) * limit, page * limit), total: items.length };
     },
-    async transition(id, { to, changedBy, decide }) {
+    async transition(id, { to, changedBy, decide, at }) {
+      transitionCalls.push({ id, to, changedBy, at });
       const row = rows.get(id);
       const snapshot = { ...row, history: [...row.history] };
       const {
@@ -218,6 +223,7 @@ function fakeBookings() {
           to_status: to,
           changed_by_role: role,
           reason,
+          created_at: at,
         });
       }
       if (effects) {
@@ -928,6 +934,23 @@ test('cancel: provider wajib alasan; tidak bisa setelah menandai selesai; refund
   });
   assert.equal(afterFinish.status, 409);
   assert.equal(afterFinish.body.error.code, 'INVALID_TRANSITION');
+});
+
+test('aksi status mengirim at yang sama dengan now() yang disuntikkan ke transition', async () => {
+  const { app, bookings, setNow } = setup();
+  const booking = await createBooking(app);
+  markPaid(bookings, booking.id);
+
+  const startAt = new Date('2026-11-02T04:15:00.000Z');
+  setNow(startAt);
+  const started = await act(app, providerUser, booking.id, 'start');
+  assert.equal(started.status, 200);
+  assert.equal(bookings.transitionCalls.length, 1);
+  assert.equal(bookings.transitionCalls[0].at, startAt);
+  assert.equal(
+    new Date(started.body.data.history.at(-1).created_at).toISOString(),
+    startAt.toISOString(),
+  );
 });
 
 test('endpoint lama accept/reject/complete/confirm-payment sudah tidak ada (404)', async () => {

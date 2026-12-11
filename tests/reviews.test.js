@@ -40,7 +40,7 @@ function bookingRow(status, extra = {}) {
   };
 }
 
-function setup(rows) {
+function setup(rows, { now } = {}) {
   const byId = new Map(rows.map((row) => [row.id, row]));
   const saved = [];
   const bookings = {
@@ -62,6 +62,7 @@ function setup(rows) {
         rating: review.rating,
         comment: review.comment,
         is_hidden: false,
+        created_at: review.createdAt,
       };
     },
   };
@@ -70,7 +71,10 @@ function setup(rows) {
       return [customer, otherCustomer, providerUser].find((user) => user.id === id) ?? null;
     },
   };
-  return { app: createApp({ bookings, reviews, users }), reviews };
+  return {
+    app: createApp({ bookings, reviews, users, ...(now ? { now } : {}) }),
+    reviews,
+  };
 }
 
 const review = (app, user, id, body, path = 'reviews') =>
@@ -88,12 +92,14 @@ test('customer pemilik memberi ulasan untuk pesanan completed; can_review beruba
   const res = await review(app, customer, row.id, { rating: 5, comment: '  Cepat dan rapi.  ' });
   assert.equal(res.status, 201);
   assert.equal(res.body.data.rating, 5);
+  assert.ok(reviews.saved[0].createdAt instanceof Date);
   assert.deepEqual(reviews.saved[0], {
     bookingId: row.id,
     customerId: customer.id,
     providerId: PROVIDER_ID,
     rating: 5,
     comment: 'Cepat dan rapi.',
+    createdAt: reviews.saved[0].createdAt,
   });
 
   const after = await request(app)
@@ -153,4 +159,16 @@ test('can_review hanya true untuk customer pemilik, status completed, belum diul
   assert.equal(await canReview(customer, reviewed), false);
   assert.equal(await canReview(customer, accepted), false);
   assert.equal(await canReview(providerUser, completed), false);
+});
+
+test('POST ulasan mengirim createdAt yang sama dengan now() yang disuntikkan', async () => {
+  const fixedNow = new Date('2026-12-16T08:30:00.000Z');
+  const row = bookingRow('completed');
+  const { app, reviews } = setup([row], { now: () => fixedNow });
+
+  const res = await review(app, customer, row.id, { rating: 5, comment: 'Sangat baik.' });
+  assert.equal(res.status, 201);
+  assert.equal(reviews.saved.length, 1);
+  assert.equal(reviews.saved[0].createdAt, fixedNow);
+  assert.equal(res.body.data.created_at, fixedNow.toISOString());
 });

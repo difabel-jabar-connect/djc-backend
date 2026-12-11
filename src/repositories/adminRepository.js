@@ -398,9 +398,10 @@ async function setUserStatus({ adminId, user, status, reason, now, settleBooking
           );
         }
         await connection.query(
-          `INSERT INTO booking_status_history (id, booking_id, from_status, to_status, changed_by, reason)
-           VALUES (?, ?, ?, ?, ?, ?)`,
-          [randomUUID(), row.id, row.status, to, adminId, bookingReason],
+          `INSERT INTO booking_status_history
+             (id, booking_id, from_status, to_status, changed_by, reason, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP(6)))`,
+          [randomUUID(), row.id, row.status, to, adminId, bookingReason, now ?? null],
         );
         await settleBooking?.(connection, { id: row.id, from: row.status, to });
       }

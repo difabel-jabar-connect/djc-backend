@@ -99,11 +99,12 @@ function generateCode() {
   return `DJC-${Array.from(bytes, (byte) => CODE_ALPHABET[byte % CODE_ALPHABET.length]).join('')}`;
 }
 
-function insertHistory(connection, { bookingId, from, to, changedBy, reason }) {
+function insertHistory(connection, { bookingId, from, to, changedBy, reason, at }) {
   return connection.query(
-    `INSERT INTO booking_status_history (id, booking_id, from_status, to_status, changed_by, reason)
-     VALUES (?, ?, ?, ?, ?, ?)`,
-    [randomUUID(), bookingId, from, to, changedBy, reason],
+    `INSERT INTO booking_status_history
+       (id, booking_id, from_status, to_status, changed_by, reason, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP(6)))`,
+    [randomUUID(), bookingId, from, to, changedBy, reason, at ?? null],
   );
 }
 
@@ -174,8 +175,9 @@ async function create(booking, { changedBy, now }) {
              (id, code, status, customer_id, provider_id, service_id, scheduled_date, start_time,
               service_mode, location_area, location_address, location_lat, location_lng,
               customer_note, pricing_type_snapshot, unit_price_snapshot, quantity, estimated_total,
-              price_total, commission_amount, payment_due_at)
-           VALUES (?, ?, 'pending_payment', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+              price_total, commission_amount, payment_due_at, created_at)
+           VALUES (?, ?, 'pending_payment', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                   COALESCE(?, CURRENT_TIMESTAMP(6)))`,
           [
             id,
             generateCode(),
@@ -197,6 +199,7 @@ async function create(booking, { changedBy, now }) {
             booking.priceTotal,
             booking.commissionAmount,
             booking.paymentDueAt,
+            now ?? null,
           ],
         );
         break;
@@ -216,6 +219,7 @@ async function create(booking, { changedBy, now }) {
       to: 'pending_payment',
       changedBy,
       reason: null,
+      at: now,
     });
   });
   return findById(id);
@@ -270,7 +274,7 @@ async function list({ customerId, providerId, statuses, page, limit }) {
  * `decide(current, { connection })` untuk validasi dan perubahan kolom, memperbarui booking,
  * menulis riwayat bila status berubah, lalu menjalankan `effects` masih di dalam transaksi.
  */
-async function transition(id, { to, changedBy, decide }) {
+async function transition(id, { to, changedBy, decide, at }) {
   await inTransaction(async (connection) => {
     const [rows] = await connection.query(
       `SELECT id, code, status, customer_id, provider_id, scheduled_date, start_time, quantity,
@@ -295,6 +299,7 @@ async function transition(id, { to, changedBy, decide }) {
         to,
         changedBy,
         reason,
+        at,
       });
     }
     if (effects) {
@@ -351,6 +356,7 @@ async function expireOne(id, now) {
         to: 'expired',
         changedBy: null,
         reason: EXPIRE_PAYMENT_REASON,
+        at: nowDate,
       });
 
       const [pendingPayments] = await connection.query(
@@ -430,6 +436,7 @@ async function autoConfirmOne(id, now, holdDays) {
         to: 'completed',
         changedBy: null,
         reason: AUTO_CONFIRM_REASON,
+        at: nowDate,
       });
 
       const availableAt = new Date(nowDate.getTime() + Number(holdDays) * DAY_MS);
