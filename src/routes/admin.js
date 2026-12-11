@@ -449,6 +449,7 @@ function createAdminRouter({
       target_id: row.target_id,
       note: row.note,
       created_at: row.created_at,
+      target_code: row.target_code ?? null,
       admin: { id: row.admin_id, name: row.admin_name },
     }));
   });

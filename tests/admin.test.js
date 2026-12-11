@@ -896,6 +896,7 @@ test('GET /admin/audit: jejak aksi admin terbaru dulu, filter aksi dan target', 
     target_id: customer.id,
     note: 'Melanggar aturan',
     created_at: '2026-11-26T06:00:00.000Z',
+    target_code: null,
     admin: { id: admin.id, name: 'Andi' },
   });
 

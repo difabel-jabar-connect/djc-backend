@@ -413,6 +413,14 @@ test(
         assert.equal(refundActions.length, 1);
         assert.equal(refundActions[0].target_type, 'booking');
         assert.equal(refundActions[0].note, 'Sengketa pelanggan disetujui oleh admin.');
+
+        // Audit menyertakan kode pesanan agar admin tidak hanya melihat potongan id.
+        const bookingAudit = await call(
+          'get',
+          `/audit?target_type=booking&target_id=${disputed.id}`,
+        );
+        assert.equal(bookingAudit.status, 200);
+        assert.equal(bookingAudit.body.data[0].target_code, disputed.code);
       },
     );
   },

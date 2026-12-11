@@ -178,7 +178,8 @@ async function listBookings({ statuses, q, dateFrom, dateTo, page, limit }) {
 }
 
 /**
- * Jejak audit `admin_actions` (append-only, hanya baca) beserta nama admin pelakunya.
+ * Jejak audit `admin_actions` (append-only, hanya baca) beserta nama admin pelakunya dan, untuk
+ * target pesanan, kode pesanannya (`target_code`).
  * Filter aksi, jenis target, id target, dan admin. Terbaru dulu.
  */
 async function listAdminActions({ action, targetType, targetId, adminId, page, limit }) {
@@ -197,8 +198,10 @@ async function listAdminActions({ action, targetType, targetId, adminId, page, l
   }
   return paginate({
     columns: `a.id, a.action, a.target_type, a.target_id, a.note, a.created_at,
-              a.admin_id, u.full_name AS admin_name`,
-    from: `FROM admin_actions a JOIN users u ON u.id = a.admin_id ${whereClause(conditions)}`,
+              a.admin_id, u.full_name AS admin_name, b.code AS target_code`,
+    from: `FROM admin_actions a JOIN users u ON u.id = a.admin_id
+           LEFT JOIN bookings b ON a.target_type = 'booking' AND b.id = a.target_id
+           ${whereClause(conditions)}`,
     params,
     orderBy: 'a.created_at DESC, a.id DESC',
     page,
