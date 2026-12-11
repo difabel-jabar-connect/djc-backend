@@ -53,6 +53,34 @@ function passwordResetMessage({ name, link }) {
   return { subject: 'Atur ulang kata sandi Difabel Jabar Connect', text, html };
 }
 
+function bankOtpMessage({ name, code, bankName, masked }) {
+  const text = [
+    `Halo ${name},`,
+    '',
+    `Gunakan kode berikut untuk memverifikasi rekening ${bankName} (${masked}) pada akun Difabel Jabar Connect Anda:`,
+    code,
+    '',
+    'Kode berlaku 10 menit dan hanya bisa dipakai sekali.',
+    'Jika Anda tidak menambah rekening, abaikan email ini dan hubungi admin.',
+  ].join('\n');
+
+  const html = `<!doctype html>
+<html lang="id">
+  <body style="margin:0;padding:24px;background:#f5f5f5;font-family:Arial,sans-serif;font-size:16px;line-height:1.6;color:#1a1a1a">
+    <div style="max-width:520px;margin:0 auto;background:#ffffff;padding:24px;border-radius:8px">
+      <h1 style="font-size:22px;margin:0 0 16px">Kode verifikasi rekening</h1>
+      <p>Halo ${escapeHtml(name)},</p>
+      <p>Gunakan kode berikut untuk memverifikasi rekening ${escapeHtml(bankName)} (${escapeHtml(masked)}) pada akun Difabel Jabar Connect Anda:</p>
+      <p style="margin:24px 0;font-size:32px;font-weight:bold;letter-spacing:6px;color:#0b5394">${escapeHtml(code)}</p>
+      <p>Kode berlaku 10 menit dan hanya bisa dipakai sekali.</p>
+      <p>Jika Anda tidak menambah rekening, abaikan email ini dan hubungi admin.</p>
+    </div>
+  </body>
+</html>`;
+
+  return { subject: 'Kode verifikasi rekening Difabel Jabar Connect', text, html };
+}
+
 let defaultTransport;
 function getTransport() {
   defaultTransport ??= nodemailer.createTransport({
@@ -95,7 +123,36 @@ function createMailer({ transport, enabled = env.mail.enabled } = {}) {
     }
   }
 
-  return { sendPasswordReset };
+  async function sendBankOtp({ to, name, code, bankName, masked }) {
+    if (!enabled) {
+      if (env.isProduction) {
+        throw new ApiError(
+          503,
+          'SERVICE_UNAVAILABLE',
+          'Verifikasi rekening lewat email belum tersedia.',
+        );
+      }
+      if (!env.isTest) console.info(`[mailer] OTP rekening untuk ${name} <${to}>: ${code}`);
+      return;
+    }
+
+    try {
+      await (transport ?? getTransport()).sendMail({
+        from: env.mail.from,
+        to,
+        ...bankOtpMessage({ name, code, bankName, masked }),
+      });
+    } catch (error) {
+      console.error(`[mailer] Gagal mengirim email OTP rekening: ${error.message}`);
+      throw new ApiError(
+        503,
+        'SERVICE_UNAVAILABLE',
+        'Email verifikasi rekening gagal dikirim. Silakan coba lagi nanti.',
+      );
+    }
+  }
+
+  return { sendPasswordReset, sendBankOtp };
 }
 
 module.exports = { createMailer, ...createMailer() };

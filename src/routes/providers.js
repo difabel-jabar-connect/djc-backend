@@ -179,8 +179,21 @@ async function sendReviewPage(res, reviews, providerId, query, options) {
 }
 
 /** P3 GET /providers/:id (publik, hanya koordinat kasar) dan ulasannya. */
-function createProvidersRouter({ providers, reviews }) {
+function createProvidersRouter({ providers, reviews, bookings, now = () => new Date() }) {
   const router = express.Router();
+
+  // GET /providers/:id/booked-slots?date=YYYY-MM-DD: jam yang sudah terisi (W6), publik,
+  // hanya rentang waktu tanpa data pelanggan, agar jadwal penuh tidak ditawarkan di langkah 2.
+  router.get('/:id/booked-slots', async (req, res) => {
+    const { date } = validate(
+      z.object({ date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Tanggal berformat YYYY-MM-DD.') }),
+      req.query,
+    );
+    const visible =
+      idSchema.safeParse(req.params.id).success && (await reviews.isPublicProvider(req.params.id));
+    if (!visible) throw new ApiError(404, 'NOT_FOUND', 'Penyedia jasa tidak ditemukan.');
+    return sendSuccess(res, await bookings.listBookedRanges(req.params.id, date, now()));
+  });
 
   // P4 GET /providers/:id/reviews: ulasan publik (yang disembunyikan admin tidak ikut).
   router.get('/:id/reviews', async (req, res) => {
@@ -237,6 +250,31 @@ function createProviderSelfRouter({ providers, reviews, users }) {
       body,
     );
     return sendSuccess(res, profile);
+  });
+
+  // POST /provider/verification/resubmit: penyedia yang ditolak mengajukan verifikasi ulang
+  // setelah memperbaiki datanya. Syarat kelengkapannya sama dengan saat admin menyetujui.
+  router.post('/verification/resubmit', async (req, res) => {
+    const current = await ownProfile(req);
+    if (current.verification_status !== 'rejected') {
+      throw new ApiError(409, 'CONFLICT', 'Profil ini tidak sedang berstatus ditolak.');
+    }
+    const missing = [
+      !current.has_nik && 'NIK',
+      !current.address_detail && 'alamat lengkap',
+      current.lat === null && 'titik lokasi peta',
+    ].filter(Boolean);
+    if (missing.length) {
+      throw new ApiError(
+        400,
+        'VALIDATION_ERROR',
+        `Lengkapi ${missing.join(', ')} sebelum mengajukan verifikasi ulang.`,
+      );
+    }
+    if (!(await providers.resubmitVerification(current.id))) {
+      throw new ApiError(409, 'CONFLICT', 'Profil ini tidak sedang berstatus ditolak.');
+    }
+    return sendSuccess(res, await ownProfile(req));
   });
 
   // PUT /provider/nik: simpan NIK terenkripsi + hash untuk verifikasi admin (tanpa plaintext di DB).

@@ -157,7 +157,8 @@ async function listBookings({ statuses, q, dateFrom, dateTo, page, limit }) {
   return paginate({
     columns: `b.id, b.code, b.status, b.scheduled_date, b.start_time, b.service_mode,
               b.location_area, b.pricing_type_snapshot, b.estimated_total, b.final_total,
-              b.payment_method, b.payment_status, b.paid_at,
+              b.price_total, b.commission_amount, b.payment_due_at, b.paid_at,
+              b.provider_done_at, b.completed_at, b.refunded_at,
               b.cancelled_by, b.status_reason, b.created_at, b.updated_at,
               sv.id AS service_id, sv.title AS service_title,
               c.id AS category_id, c.name AS category_name,
@@ -177,7 +178,8 @@ async function listBookings({ statuses, q, dateFrom, dateTo, page, limit }) {
 }
 
 /**
- * Jejak audit `admin_actions` (append-only, hanya baca) beserta nama admin pelakunya.
+ * Jejak audit `admin_actions` (append-only, hanya baca) beserta nama admin pelakunya dan, untuk
+ * target pesanan, kode pesanannya (`target_code`).
  * Filter aksi, jenis target, id target, dan admin. Terbaru dulu.
  */
 async function listAdminActions({ action, targetType, targetId, adminId, page, limit }) {
@@ -196,8 +198,10 @@ async function listAdminActions({ action, targetType, targetId, adminId, page, l
   }
   return paginate({
     columns: `a.id, a.action, a.target_type, a.target_id, a.note, a.created_at,
-              a.admin_id, u.full_name AS admin_name`,
-    from: `FROM admin_actions a JOIN users u ON u.id = a.admin_id ${whereClause(conditions)}`,
+              a.admin_id, u.full_name AS admin_name, b.code AS target_code`,
+    from: `FROM admin_actions a JOIN users u ON u.id = a.admin_id
+           LEFT JOIN bookings b ON a.target_type = 'booking' AND b.id = a.target_id
+           ${whereClause(conditions)}`,
     params,
     orderBy: 'a.created_at DESC, a.id DESC',
     page,
@@ -355,39 +359,53 @@ async function setReviewHidden({ adminId, review, hidden, reason }) {
 }
 
 /**
- * Menangguhkan atau mengaktifkan kembali akun (FR-ADM-05). Saat ditangguhkan, booking
- * `requested`/`accepted` milik akun itu (sebagai customer atau provider) dibatalkan
- * berantai dengan `cancelled_by = admin` dan riwayat status. Mengembalikan jumlah booking
- * yang dibatalkan.
+ * Menangguhkan atau mengaktifkan kembali akun (FR-ADM-05). Saat ditangguhkan, pesanan aktif
+ * (`pending_payment`, `paid`, `in_progress`) milik akun itu (sebagai customer atau provider)
+ * dibatalkan (`cancelled`) atau direfund (`refunded`) berantai dengan `cancelled_by = admin`,
+ * riwayat status, dan penyelesaian pembayaran lewat `settleBooking`. Mengembalikan jumlah
+ * pesanan yang terdampak.
  */
-async function setUserStatus({ adminId, user, status, reason }) {
+async function setUserStatus({ adminId, user, status, reason, now, settleBooking }) {
   return inTransaction(async (connection) => {
     await connection.query('UPDATE users SET status = ? WHERE id = ?', [status, user.id]);
 
-    let cancelled = 0;
+    let affected = 0;
     if (status === 'suspended') {
       const bookingReason = `Akun ${user.role === 'provider' ? 'penyedia jasa' : 'pemesan'} dinonaktifkan oleh admin.`;
       const [rows] = await connection.query(
         `SELECT b.id, b.status FROM bookings b
          LEFT JOIN provider_profiles p ON p.id = b.provider_id
-         WHERE b.status IN ('requested', 'accepted', 'in_progress')
+         WHERE b.status IN ('pending_payment', 'paid', 'in_progress')
            AND (b.customer_id = ? OR p.user_id = ?)
          FOR UPDATE`,
         [user.id, user.id],
       );
       for (const row of rows) {
+        const to = row.status === 'pending_payment' ? 'cancelled' : 'refunded';
+        if (to === 'refunded') {
+          await connection.query(
+            `UPDATE bookings
+             SET status = ?, cancelled_by = 'admin', status_reason = ?, refunded_at = ?
+             WHERE id = ?`,
+            [to, bookingReason, now, row.id],
+          );
+        } else {
+          await connection.query(
+            `UPDATE bookings
+             SET status = ?, cancelled_by = 'admin', status_reason = ?
+             WHERE id = ?`,
+            [to, bookingReason, row.id],
+          );
+        }
         await connection.query(
-          `UPDATE bookings SET status = 'cancelled', cancelled_by = 'admin', status_reason = ?
-           WHERE id = ?`,
-          [bookingReason, row.id],
+          `INSERT INTO booking_status_history
+             (id, booking_id, from_status, to_status, changed_by, reason, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP(6)))`,
+          [randomUUID(), row.id, row.status, to, adminId, bookingReason, now ?? null],
         );
-        await connection.query(
-          `INSERT INTO booking_status_history (id, booking_id, from_status, to_status, changed_by, reason)
-           VALUES (?, ?, ?, 'cancelled', ?, ?)`,
-          [randomUUID(), row.id, row.status, adminId, bookingReason],
-        );
+        await settleBooking?.(connection, { id: row.id, from: row.status, to });
       }
-      cancelled = rows.length;
+      affected = rows.length;
     }
 
     await logAdminAction(connection, {
@@ -397,12 +415,18 @@ async function setUserStatus({ adminId, user, status, reason }) {
       targetId: user.id,
       note: reason ?? null,
     });
-    return cancelled;
+    return affected;
   });
+}
+
+/** Mencatat aksi admin di dalam transaksi pemanggil. */
+function recordAction(connection, { adminId, action, targetType, targetId, note = null }) {
+  return logAdminAction(connection, { adminId, action, targetType, targetId, note });
 }
 
 module.exports = {
   logNikView,
+  recordAction,
   dashboard,
   listProviders,
   listReviews,

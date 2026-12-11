@@ -93,10 +93,12 @@ test(
       quantity: 1,
       estimated_total: 50000,
       final_total: status === 'completed' ? 50000 : null,
+      price_total: 50000,
+      commission_amount: 5000,
       status,
     });
     await knex('bookings').insert([
-      booking(ids.active, 'accepted', 'A'),
+      booking(ids.active, 'paid', 'A'),
       booking(ids.done, 'completed', 'D'),
     ]);
 

@@ -52,12 +52,12 @@ async function listMessages(bookingId, { limit, before }) {
   return { items: rows.slice(0, limit).reverse(), hasMore };
 }
 
-async function createMessage({ bookingId, senderId, senderRole, text }) {
+async function createMessage({ bookingId, senderId, senderRole, text, createdAt }) {
   const id = randomUUID();
   await db.getPool().query(
-    `INSERT INTO booking_messages (id, booking_id, sender_id, sender_role, message_text)
-     VALUES (?, ?, ?, ?, ?)`,
-    [id, bookingId, senderId, senderRole, text],
+    `INSERT INTO booking_messages (id, booking_id, sender_id, sender_role, message_text, created_at)
+     VALUES (?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP(6)))`,
+    [id, bookingId, senderId, senderRole, text, createdAt ?? null],
   );
   return findMessage(bookingId, id);
 }
@@ -99,7 +99,7 @@ async function inbox({ userId, role, activeStatuses, page, limit }) {
             p.photo_alt AS provider_photo_alt, p.disability_type AS provider_disability_type,
             cu.full_name AS customer_full_name,
             EXISTS (SELECT 1 FROM booking_status_history h
-                    WHERE h.booking_id = b.id AND h.to_status = 'accepted') AS was_accepted,
+                    WHERE h.booking_id = b.id AND h.to_status = 'paid') AS was_paid,
             lm.id AS last_id, lm.sender_id AS last_sender_id, lm.sender_role AS last_sender_role,
             lm.message_text AS last_text, lm.created_at AS last_created_at,
             (SELECT COUNT(*) FROM booking_messages u

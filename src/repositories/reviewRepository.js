@@ -32,16 +32,16 @@ async function recomputeProviderRating(connection, providerId) {
  * Menyimpan review untuk satu booking lalu menghitung ulang rating provider dalam satu
  * transaksi. Melempar error mysql2 ER_DUP_ENTRY jika booking sudah punya review.
  */
-async function createForBooking({ bookingId, customerId, providerId, rating, comment }) {
+async function createForBooking({ bookingId, customerId, providerId, rating, comment, createdAt }) {
   const connection = await db.getPool().getConnection();
   const id = randomUUID();
   try {
     await connection.beginTransaction();
     await lockProvider(connection, providerId);
     await connection.query(
-      `INSERT INTO reviews (id, booking_id, customer_id, provider_id, rating, comment)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-      [id, bookingId, customerId, providerId, rating, comment],
+      `INSERT INTO reviews (id, booking_id, customer_id, provider_id, rating, comment, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP(6)))`,
+      [id, bookingId, customerId, providerId, rating, comment, createdAt ?? null],
     );
     await recomputeProviderRating(connection, providerId);
     await connection.commit();

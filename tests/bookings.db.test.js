@@ -1,6 +1,5 @@
-// Tes booking dan riwayat status dengan MySQL sungguhan. Hanya jalan jika DB_TEST=1.
-// Membuat customer, provider, layanan, dan jadwal uji dengan id acak, lalu menghapus
-// semuanya lagi (termasuk booking dan riwayatnya). Data lain tidak disentuh.
+// Tes alur booking baru, pembayaran mock gateway, refund, dan ledger dengan MySQL sungguhan.
+// Hanya jalan jika DB_TEST=1. Data uji dibuat dengan id acak lalu dihapus kembali di t.after.
 process.env.NODE_ENV = 'test';
 
 const test = require('node:test');
@@ -10,32 +9,65 @@ const request = require('supertest');
 const { createTestCategory, deleteTestCategory } = require('./helpers/testCategory');
 
 test(
-  'booking, transisi status, dan riwayat ke database',
+  'siklus booking bayar dulu, webhook, refund, dan ledger ke database',
   { skip: process.env.DB_TEST !== '1' },
   async (t) => {
     const knex = require('knex')(require('../knexfile'));
     const db = require('../src/config/db');
+    const env = require('../src/config/env');
     const createApp = require('../src/app');
+    const { createGateway } = require('../src/payments/gateway');
+    const { sign } = require('../src/payments/signature');
     const { signToken } = require('../src/utils/token');
 
     const suffix = randomUUID().slice(0, 8);
     const ids = {
       customer: randomUUID(),
-      otherCustomer: randomUUID(),
       providerUser: randomUUID(),
+      otherProviderUser: randomUUID(),
       provider: randomUUID(),
-      hourly: randomUUID(),
+      otherProvider: randomUUID(),
       fixed: randomUUID(),
     };
+    const recordedEventIds = [];
 
     t.after(async () => {
-      const bookingIds = await knex('bookings').where({ provider_id: ids.provider }).pluck('id');
-      await knex('booking_status_history').whereIn('booking_id', bookingIds).del();
-      await knex('bookings').whereIn('id', bookingIds).del();
+      const bookings = await knex('bookings')
+        .where({ provider_id: ids.provider })
+        .select('id', 'code');
+      const bookingIds = bookings.map((row) => row.id);
+      const bookingCodes = bookings.map((row) => row.code);
+
+      if (recordedEventIds.length) {
+        await knex('gateway_events').whereIn('event_id', recordedEventIds).del();
+      }
+      if (bookingIds.length) {
+        const invoiceIds = await knex('payments')
+          .whereIn('booking_id', bookingIds)
+          .pluck('gateway_invoice_id');
+        if (invoiceIds.length) {
+          const placeholders = invoiceIds.map(() => '?').join(', ');
+          await knex('gateway_events')
+            .whereRaw(
+              `JSON_UNQUOTE(JSON_EXTRACT(payload, '$.invoice_id')) IN (${placeholders})`,
+              invoiceIds,
+            )
+            .del();
+        }
+        await knex('ledger_entries').whereIn('booking_id', bookingIds).del();
+        await knex('payments').whereIn('booking_id', bookingIds).del();
+        await knex('booking_status_history').whereIn('booking_id', bookingIds).del();
+        await knex('bookings').whereIn('id', bookingIds).del();
+      }
+      if (bookingCodes.length) {
+        await knex('mock_gateway_invoices').whereIn('reference', bookingCodes).del();
+      }
       await knex('services').where({ provider_id: ids.provider }).del();
       await knex('provider_availability').where({ provider_id: ids.provider }).del();
-      await knex('provider_profiles').where({ id: ids.provider }).del();
-      await knex('users').whereIn('id', [ids.customer, ids.otherCustomer, ids.providerUser]).del();
+      await knex('provider_profiles').whereIn('id', [ids.provider, ids.otherProvider]).del();
+      await knex('users')
+        .whereIn('id', [ids.customer, ids.providerUser, ids.otherProviderUser])
+        .del();
       await deleteTestCategory(knex, suffix);
       await knex.destroy();
       await db.closePool();
@@ -53,14 +85,6 @@ test(
         password_hash: 'x',
       },
       {
-        id: ids.otherCustomer,
-        role: 'customer',
-        full_name: 'Uji Pemesan Dua',
-        email: `uji-pemesan2-${suffix}@djc.test`,
-        phone: '+6281299990015',
-        password_hash: 'x',
-      },
-      {
         id: ids.providerUser,
         role: 'provider',
         full_name: 'Uji Penyedia Booking',
@@ -68,20 +92,43 @@ test(
         phone: '+6281299990014',
         password_hash: 'x',
       },
+      {
+        id: ids.otherProviderUser,
+        role: 'provider',
+        full_name: 'Uji Penyedia Lain',
+        email: `uji-penyedia-lain-${suffix}@djc.test`,
+        phone: '+6281299990016',
+        password_hash: 'x',
+      },
     ]);
-    await knex('provider_profiles').insert({
-      id: ids.provider,
-      user_id: ids.providerUser,
-      display_name: 'Uji Penyedia Booking',
-      alumni_reg_no: `UJI-B-${suffix}`,
-      city: 'Kota Bandung',
-      address_detail: 'Jl. Uji No. 2',
-      lat: -6.9,
-      lng: 107.6,
-      public_lat: -6.9,
-      public_lng: 107.6,
-      verification_status: 'verified',
-    });
+    await knex('provider_profiles').insert([
+      {
+        id: ids.provider,
+        user_id: ids.providerUser,
+        display_name: 'Uji Penyedia Booking',
+        alumni_reg_no: `UJI-B-${suffix}`,
+        city: 'Kota Bandung',
+        address_detail: 'Jl. Uji No. 2',
+        lat: -6.9,
+        lng: 107.6,
+        public_lat: -6.9,
+        public_lng: 107.6,
+        verification_status: 'verified',
+      },
+      {
+        id: ids.otherProvider,
+        user_id: ids.otherProviderUser,
+        display_name: 'Uji Penyedia Lain',
+        alumni_reg_no: `UJI-BL-${suffix}`,
+        city: 'Kota Bandung',
+        address_detail: 'Jl. Uji No. 9',
+        lat: -6.9,
+        lng: 107.6,
+        public_lat: -6.9,
+        public_lng: 107.6,
+        verification_status: 'verified',
+      },
+    ]);
     await knex('provider_availability').insert({
       id: randomUUID(),
       provider_id: ids.provider,
@@ -89,215 +136,167 @@ test(
       start_time: '08:00',
       end_time: '16:00',
     });
-    await knex('services').insert([
-      {
-        id: ids.hourly,
-        provider_id: ids.provider,
-        category_id: category.id,
-        title: 'Uji per jam',
-        pricing_type: 'hourly',
-        price_amount: 40000,
-        min_hours: 2,
-        service_mode: 'both',
-      },
-      {
-        id: ids.fixed,
-        provider_id: ids.provider,
-        category_id: category.id,
-        title: 'Uji harga tetap',
-        pricing_type: 'fixed',
-        price_amount: 50000,
-        service_mode: 'at_provider',
-      },
-    ]);
+    await knex('services').insert({
+      id: ids.fixed,
+      provider_id: ids.provider,
+      category_id: category.id,
+      title: 'Uji harga tetap 150k',
+      pricing_type: 'fixed',
+      price_amount: 150000,
+      service_mode: 'at_provider',
+    });
 
-    // Senin 2 November 2026, 10.00 WIB.
-    const app = createApp({ now: () => new Date('2026-11-02T03:00:00Z') });
+    // Senin 2 November 2026 pukul 10.00 WIB; jadwal pesanan adalah Senin minggu depan (2026-11-09).
+    let clockNow = new Date('2026-11-02T03:00:00.000Z');
+    const SCHEDULE_DATE = '2026-11-09';
+
+    let app;
+    const gateway = createGateway({
+      now: () => clockNow,
+      notify: async (event) => {
+        recordedEventIds.push(event.event_id);
+        const body = JSON.stringify(event);
+        await request(app)
+          .post('/api/v1/payments/webhook')
+          .set('content-type', 'application/json')
+          .set('x-mock-signature', sign(env.payments.mockSecret, body))
+          .send(body);
+      },
+    });
+    app = createApp({ gateway, now: () => clockNow });
+
     const asCustomer = `Bearer ${signToken({ id: ids.customer, role: 'customer' }).token}`;
     const asProvider = `Bearer ${signToken({ id: ids.providerUser, role: 'provider' }).token}`;
-    const asOtherCustomer = `Bearer ${
-      signToken({ id: ids.otherCustomer, role: 'customer' }).token
+    const asOtherProvider = `Bearer ${
+      signToken({ id: ids.otherProviderUser, role: 'provider' }).token
     }`;
 
-    const created = await request(app)
-      .post('/api/v1/bookings')
-      .set('Authorization', asCustomer)
-      .send({
-        service_id: ids.hourly,
-        scheduled_date: '2026-11-02',
-        start_time: '10:00',
-        service_mode: 'at_customer',
-        quantity: 3,
-        location_area: 'Coblong, Kota Bandung',
-        location_address: 'Jl. Uji Customer No. 3',
-        location_lat: -6.24,
-        location_lng: 106.98,
-      });
-    assert.equal(created.status, 201, JSON.stringify(created.body));
-    const id = created.body.data.id;
-    assert.match(created.body.data.code, /^DJC-[2-9A-Z]{8}$/);
-    assert.equal(created.body.data.estimated_total, 120000);
-
-    const asProviderView = await request(app)
-      .get(`/api/v1/bookings/${id}`)
-      .set('Authorization', asProvider);
-    assert.equal(asProviderView.body.data.customer.name, 'Uji P.');
-    assert.equal(asProviderView.body.data.location.address, null, 'alamat belum dibuka (BE-07)');
-    assert.equal(asProviderView.body.data.location.area, 'Coblong, Kota Bandung');
-
-    const view = async (auth) =>
-      (await request(app).get(`/api/v1/bookings/${id}`).set('Authorization', auth)).body.data;
-
-    for (const [name, body] of [
-      ['accept', {}],
-      ['start', {}],
-      ['complete', { actual_quantity: 2.5 }],
-    ]) {
-      const res = await request(app)
-        .put(`/api/v1/bookings/${id}/${name}`)
-        .set('Authorization', asProvider)
-        .send(body);
-      assert.equal(res.status, 200, `${name}: ${JSON.stringify(res.body)}`);
-
-      // BE-07: kontak dan alamat terbuka saat accepted/in_progress, dikunci lagi saat completed.
-      const open = name !== 'complete';
-      const providerView = await view(asProvider);
-      assert.equal(
-        providerView.customer.phone,
-        open ? '+6281299990013' : null,
-        `${name}: telepon customer`,
-      );
-      assert.equal(
-        providerView.location.address,
-        open ? 'Jl. Uji Customer No. 3' : null,
-        `${name}: alamat customer`,
-      );
-      assert.equal(
-        providerView.customer.name,
-        'Uji Pemesan',
-        'nama lengkap setelah pernah diterima',
-      );
-      const customerView = await view(asCustomer);
-      assert.equal(
-        customerView.provider.phone,
-        open ? '+6281299990014' : null,
-        `${name}: telepon provider`,
-      );
-    }
-
-    const stored = await knex('bookings').where({ id }).first();
-    assert.equal(stored.status, 'completed');
-    assert.equal(Number(stored.final_total), 100000);
-    assert.equal(Number(stored.actual_quantity), 2.5);
-
-    const history = await knex('booking_status_history')
-      .where({ booking_id: id })
-      .orderBy('created_at')
-      .select('from_status', 'to_status', 'changed_by');
-    assert.deepEqual(
-      history.map((h) => `${h.from_status}->${h.to_status}`),
-      ['null->requested', 'requested->accepted', 'accepted->in_progress', 'in_progress->completed'],
-    );
-    assert.equal(history[0].changed_by, ids.customer);
-    assert.equal(history[1].changed_by, ids.providerUser);
-
-    const list = await request(app)
-      .get('/api/v1/bookings?status=completed')
-      .set('Authorization', asCustomer);
-    assert.deepEqual(
-      list.body.data.map((b) => b.id),
-      [id],
-    );
-
-    // Reject dan cancel menyimpan alasan dan cancelled_by sesuai CHECK database.
-    const second = await request(app)
-      .post('/api/v1/bookings')
-      .set('Authorization', asCustomer)
-      .send({
+    const bookAt = async (startTime) =>
+      request(app).post('/api/v1/bookings').set('Authorization', asCustomer).send({
         service_id: ids.fixed,
-        scheduled_date: '2026-11-09',
-        start_time: '10:00',
-        service_mode: 'at_provider',
-      });
-    const rejected = await request(app)
-      .put(`/api/v1/bookings/${second.body.data.id}/reject`)
-      .set('Authorization', asProvider)
-      .send({ reason: 'Kapasitas penuh di jam tersebut' });
-    assert.equal(rejected.status, 200);
-    assert.equal(
-      (await knex('bookings').where({ id: second.body.data.id }).first()).status_reason,
-      'Kapasitas penuh di jam tersebut',
-    );
-
-    const third = await request(app)
-      .post('/api/v1/bookings')
-      .set('Authorization', asCustomer)
-      .send({
-        service_id: ids.fixed,
-        scheduled_date: '2026-11-09',
-        start_time: '11:00',
-        service_mode: 'at_provider',
-      });
-    const cancelled = await request(app)
-      .post(`/api/v1/bookings/${third.body.data.id}/cancel`)
-      .set('Authorization', asCustomer)
-      .send({});
-    assert.equal(cancelled.status, 200);
-    const cancelledRow = await knex('bookings').where({ id: third.body.data.id }).first();
-    assert.equal(cancelledRow.cancelled_by, 'customer');
-
-    // CHECK bookings_completed_totals_check menolak completed tanpa final_total.
-    await assert.rejects(
-      knex('bookings')
-        .where({ id: third.body.data.id })
-        .update({ status: 'completed', cancelled_by: null }),
-      /bookings_completed_totals_check/,
-    );
-
-    // Accept menolak jadwal yang tumpang tindih (start_time + quantity jam) dengan pesanan
-    // yang sudah diterima: 09:00–11:00 sudah diterima, 10:00 bentrok, 11:00 pas setelahnya.
-    const book = async (startTime, as = asCustomer) => {
-      const res = await request(app).post('/api/v1/bookings').set('Authorization', as).send({
-        service_id: ids.hourly,
-        scheduled_date: '2026-11-16',
+        scheduled_date: SCHEDULE_DATE,
         start_time: startTime,
         service_mode: 'at_provider',
-        quantity: 2,
       });
-      assert.equal(res.status, 201, JSON.stringify(res.body));
-      return res.body.data.id;
-    };
-    const accept = (bookingId) =>
-      request(app).put(`/api/v1/bookings/${bookingId}/accept`).set('Authorization', asProvider);
-    // 10:00 diajukan customer lain: customer yang sama tidak boleh memesan jam yang bertabrakan.
-    const nine = await book('09:00');
-    const ten = await book('10:00', asOtherCustomer);
-    const eleven = await book('11:00');
-    assert.equal((await accept(nine)).status, 200);
-    const clash = await accept(ten);
-    assert.equal(clash.status, 409, JSON.stringify(clash.body));
-    assert.equal(clash.body.error.code, 'CONFLICT');
-    assert.equal((await knex('bookings').where({ id: ten }).first()).status, 'requested');
-    assert.equal((await accept(eleven)).status, 200);
 
-    // Setelah 09:00–11:00 diterima, pesanan baru yang menabrak jam itu ditolak 409.
-    const taken = await request(app)
-      .post('/api/v1/bookings')
-      .set('Authorization', asOtherCustomer)
-      .send({
-        service_id: ids.hourly,
-        scheduled_date: '2026-11-16',
-        start_time: '09:30',
-        service_mode: 'at_provider',
-        quantity: 2,
-      });
-    assert.equal(taken.status, 409, JSON.stringify(taken.body));
+    // (a) Pesan → pay → bayar sukses (notifikasi duplikat) → booking paid, riwayat & event 1 baris.
+    const createdA = await bookAt('09:00');
+    assert.equal(createdA.status, 201, JSON.stringify(createdA.body));
+    const bookingA = createdA.body.data;
+    assert.equal(bookingA.status, 'pending_payment');
 
-    // Detail pesanan membawa kategori layanan dan rating penyedia.
-    const detail = await request(app)
-      .get(`/api/v1/bookings/${nine}`)
-      .set('Authorization', asCustomer);
-    assert.equal(detail.body.data.service.category.id, category.id);
-    assert.equal(detail.body.data.provider.rating_count, 0);
+    const payA = await request(app)
+      .post(`/api/v1/bookings/${bookingA.id}/pay`)
+      .set('Authorization', asCustomer)
+      .send({});
+    assert.equal(payA.status, 200, JSON.stringify(payA.body));
+    const paymentA = await knex('payments').where({ booking_id: bookingA.id }).first();
+    assert.ok(paymentA);
+
+    const { event: eventA } = await gateway.payInvoice(paymentA.gateway_invoice_id, {
+      outcome: 'success',
+      duplicate: true,
+    });
+
+    const storedA = await knex('bookings').where({ id: bookingA.id }).first();
+    assert.equal(storedA.status, 'paid');
+    assert.ok(storedA.paid_at);
+
+    const paidHistoryA = await knex('booking_status_history').where({
+      booking_id: bookingA.id,
+      to_status: 'paid',
+    });
+    assert.equal(paidHistoryA.length, 1);
+
+    const eventsA = await knex('gateway_events').where({ event_id: eventA.event_id });
+    assert.equal(eventsA.length, 1);
+    assert.equal(eventsA[0].result, 'paid');
+
+    // (b) Pesanan kedua jam lain → bayar gagal → expired → jam sama bisa dipesan lagi (201).
+    const createdB = await bookAt('11:00');
+    assert.equal(createdB.status, 201, JSON.stringify(createdB.body));
+    const bookingB = createdB.body.data;
+
+    const payB = await request(app)
+      .post(`/api/v1/bookings/${bookingB.id}/pay`)
+      .set('Authorization', asCustomer)
+      .send({});
+    assert.equal(payB.status, 200, JSON.stringify(payB.body));
+    const paymentB = await knex('payments').where({ booking_id: bookingB.id }).first();
+
+    await gateway.payInvoice(paymentB.gateway_invoice_id, { outcome: 'failed' });
+    const storedB = await knex('bookings').where({ id: bookingB.id }).first();
+    assert.equal(storedB.status, 'expired');
+
+    const rebookB = await bookAt('11:00');
+    assert.equal(rebookB.status, 201, JSON.stringify(rebookB.body));
+
+    // (c) Pesanan (a): maju ke tanggal jadwal → start → finish → confirm → 2 baris ledger = 135000.
+    clockNow = new Date('2026-11-09T03:00:00.000Z');
+    const started = await request(app)
+      .post(`/api/v1/bookings/${bookingA.id}/start`)
+      .set('Authorization', asProvider)
+      .send({});
+    assert.equal(started.status, 200, JSON.stringify(started.body));
+    assert.equal(started.body.data.status, 'in_progress');
+
+    const finished = await request(app)
+      .post(`/api/v1/bookings/${bookingA.id}/finish`)
+      .set('Authorization', asProvider)
+      .send({});
+    assert.equal(finished.status, 200, JSON.stringify(finished.body));
+    assert.ok(finished.body.data.provider_done_at);
+
+    const confirmed = await request(app)
+      .post(`/api/v1/bookings/${bookingA.id}/confirm`)
+      .set('Authorization', asCustomer)
+      .send({});
+    assert.equal(confirmed.status, 200, JSON.stringify(confirmed.body));
+    assert.equal(confirmed.body.data.status, 'completed');
+
+    const completedA = await knex('bookings').where({ id: bookingA.id }).first();
+    const ledgerA = await knex('ledger_entries').where({ booking_id: bookingA.id });
+    assert.equal(ledgerA.length, 2);
+    const netSum = ledgerA.reduce((sum, entry) => sum + Number(entry.amount), 0);
+    assert.equal(netSum, 135000);
+    const expectedAvailableMs = new Date(completedA.completed_at).getTime() + 3 * 86400000;
+    for (const entry of ledgerA) {
+      assert.equal(new Date(entry.available_at).getTime(), expectedAvailableMs);
+    }
+
+    // (d) Pesanan ketiga dibayar lalu dibatalkan pelanggan → refunded di booking, payment, & mock.
+    const createdC = await bookAt('13:00');
+    assert.equal(createdC.status, 201, JSON.stringify(createdC.body));
+    const bookingC = createdC.body.data;
+
+    const payC = await request(app)
+      .post(`/api/v1/bookings/${bookingC.id}/pay`)
+      .set('Authorization', asCustomer)
+      .send({});
+    assert.equal(payC.status, 200, JSON.stringify(payC.body));
+    const paymentC = await knex('payments').where({ booking_id: bookingC.id }).first();
+
+    await gateway.payInvoice(paymentC.gateway_invoice_id, { outcome: 'success' });
+    const cancelledC = await request(app)
+      .post(`/api/v1/bookings/${bookingC.id}/cancel`)
+      .set('Authorization', asCustomer)
+      .send({});
+    assert.equal(cancelledC.status, 200, JSON.stringify(cancelledC.body));
+    assert.equal(cancelledC.body.data.status, 'refunded');
+
+    const storedPaymentC = await knex('payments').where({ id: paymentC.id }).first();
+    assert.equal(storedPaymentC.status, 'refunded');
+    const mockInvoiceC = await knex('mock_gateway_invoices')
+      .where({ id: paymentC.gateway_invoice_id })
+      .first();
+    assert.equal(mockInvoiceC.status, 'refunded');
+    const ledgerC = await knex('ledger_entries').where({ booking_id: bookingC.id });
+    assert.equal(ledgerC.length, 0);
+
+    // (e) Penyedia lain membuka pesanan (a) → 404.
+    const foreignView = await request(app)
+      .get(`/api/v1/bookings/${bookingA.id}`)
+      .set('Authorization', asOtherProvider);
+    assert.equal(foreignView.status, 404);
   },
 );

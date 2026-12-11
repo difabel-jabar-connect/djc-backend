@@ -22,6 +22,6 @@ module.exports = {
     tableName: 'knex_migrations',
   },
   seeds: {
-    directory: './db/seeds',
+    directory: process.env.SEED_SET === 'demo' ? './db/seeds-demo' : './db/seeds',
   },
 };
