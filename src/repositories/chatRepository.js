@@ -52,12 +52,12 @@ async function listMessages(bookingId, { limit, before }) {
   return { items: rows.slice(0, limit).reverse(), hasMore };
 }
 
-async function createMessage({ bookingId, senderId, senderRole, text }) {
+async function createMessage({ bookingId, senderId, senderRole, text, createdAt }) {
   const id = randomUUID();
   await db.getPool().query(
-    `INSERT INTO booking_messages (id, booking_id, sender_id, sender_role, message_text)
-     VALUES (?, ?, ?, ?, ?)`,
-    [id, bookingId, senderId, senderRole, text],
+    `INSERT INTO booking_messages (id, booking_id, sender_id, sender_role, message_text, created_at)
+     VALUES (?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP(6)))`,
+    [id, bookingId, senderId, senderRole, text, createdAt ?? null],
   );
   return findMessage(bookingId, id);
 }

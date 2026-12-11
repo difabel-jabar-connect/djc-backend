@@ -68,6 +68,7 @@ function createDisputeRefund({
               bookingId: cur.id,
               amount: clawback,
               availableAt: at,
+              createdAt: at,
             });
             await admin.recordAction(connection, {
               adminId,

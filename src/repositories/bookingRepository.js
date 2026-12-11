@@ -446,6 +446,7 @@ async function autoConfirmOne(id, now, holdDays) {
         priceTotal: Number(row.price_total),
         commissionAmount: Number(row.commission_amount),
         availableAt,
+        createdAt: nowDate,
       });
 
       return { id: row.id };

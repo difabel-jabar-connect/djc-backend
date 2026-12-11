@@ -133,8 +133,8 @@ async function createRequested({
 
       await connection.query(
         `INSERT INTO ledger_entries
-           (id, provider_id, payout_id, type, amount, available_at, dedupe_key, note)
-         VALUES (?, ?, ?, 'payout', ?, ?, ?, ?)`,
+           (id, provider_id, payout_id, type, amount, available_at, dedupe_key, note, created_at)
+         VALUES (?, ?, ?, 'payout', ?, ?, ?, ?, ?)`,
         [
           randomUUID(),
           providerId,
@@ -143,6 +143,7 @@ async function createRequested({
           now,
           `${payoutId}:payout`,
           'Pencairan dana',
+          now,
         ],
       );
 
@@ -281,8 +282,8 @@ async function processTransferEvent({ event, now }) {
         );
         await connection.query(
           `INSERT INTO ledger_entries
-             (id, provider_id, payout_id, type, amount, available_at, dedupe_key, note)
-           VALUES (?, ?, ?, 'payout_reversal', ?, ?, ?, ?)`,
+             (id, provider_id, payout_id, type, amount, available_at, dedupe_key, note, created_at)
+           VALUES (?, ?, ?, 'payout_reversal', ?, ?, ?, ?, ?)`,
           [
             randomUUID(),
             payout.provider_id,
@@ -291,6 +292,7 @@ async function processTransferEvent({ event, now }) {
             now,
             `${payout.id}:reversal`,
             'Pencairan gagal, dana dikembalikan',
+            now,
           ],
         );
         result = 'payout_failed';

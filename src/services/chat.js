@@ -169,6 +169,7 @@ function createChatService({ chat, users, hub, now = () => new Date() }) {
         senderId: auth.userId,
         senderRole: viewer,
         text,
+        createdAt: now(),
       }),
     );
     hub.toBooking(booking.id, 'new_message', message);

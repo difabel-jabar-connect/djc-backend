@@ -29,14 +29,23 @@ function insertHistory(connection, { bookingId, from, to, changedBy, reason, at 
 }
 
 /** Membuat baris pembayaran pending baru untuk tagihan gateway. */
-async function createPending({ bookingId, gateway, invoiceId, amount, payUrl, expiresAt }) {
+async function createPending({
+  bookingId,
+  gateway,
+  invoiceId,
+  amount,
+  payUrl,
+  expiresAt,
+  createdAt,
+}) {
   const id = randomUUID();
   const pool = db.getPool();
   await pool.query(
     `INSERT INTO payments
-       (id, booking_id, gateway, gateway_invoice_id, amount, status, pay_url, expires_at)
-     VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)`,
-    [id, bookingId, gateway, invoiceId, amount, payUrl, expiresAt],
+       (id, booking_id, gateway, gateway_invoice_id, amount, status, pay_url, expires_at,
+        created_at)
+     VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, COALESCE(?, CURRENT_TIMESTAMP(6)))`,
+    [id, bookingId, gateway, invoiceId, amount, payUrl, expiresAt, createdAt ?? null],
   );
   const [rows] = await pool.query(`SELECT ${PAYMENT_COLUMNS} FROM payments WHERE id = ? LIMIT 1`, [
     id,

@@ -963,6 +963,7 @@ test('POST /admin/bookings/:id/refund: pesanan completed di-refund, pendapatan d
     bookingId: completed.id,
     amount: 135000,
     availableAt: NOW,
+    createdAt: NOW,
   });
   assert.deepEqual(repo.actions.at(-1), {
     adminId: admin.id,

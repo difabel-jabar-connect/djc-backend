@@ -516,6 +516,7 @@ function createBookingsRouter({
         amount,
         payUrl,
         expiresAt: row.payment_due_at,
+        createdAt: at,
       });
     }
 
@@ -699,6 +700,7 @@ function createBookingsRouter({
               priceTotal: Number(cur.price_total),
               commissionAmount: Number(cur.commission_amount),
               availableAt,
+              createdAt: at,
             }),
         };
       },
