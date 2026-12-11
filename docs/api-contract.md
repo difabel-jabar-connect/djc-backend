@@ -6,14 +6,16 @@
 | --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Pemilik dokumen | Backend (deonaja/difabel-jabar-connect#15)                                                                                                                                                                                             |
 | Pemeriksa       | Software Engineering (kesesuaian requirement dan flow), Full-stack (integrasi Express dan React/Vite)                                                                                                                                  |
-| Versi           | Draft v0.1                                                                                                                                                                                                                             |
+| Versi           | Draft v0.2 (alur bayar di muka, 12 Desember 2026)                                                                                                                                                                                      |
 | Status          | `Proposed`                                                                                                                                                                                                                             |
 | Target          | Baseline v1 setelah review SE dan Full-stack, paling lambat 25 Oktober 2026                                                                                                                                                            |
 | Acuan           | Di repository dokumentasi [deonaja/difabel-jabar-connect](https://github.com/deonaja/difabel-jabar-connect): `docs/technical/data-model.md`, `docs/requirements/*` (deonaja/difabel-jabar-connect#11), notulen Week 1 (4 Oktober 2026) |
 
 Kontrak ini hanya mencakup **core flow** `Search → Provider → Location → Booking → Review` beserta autentikasi. Endpoint pengelolaan provider, admin, dan Cloudinary didaftar di bagian akhir sebagai rencana, belum dirinci.
 
-Seluruh endpoint di dokumen ini berstatus `Proposed` sampai direview. Yang sudah diimplementasikan: `GET /api/v1/health`, auth A1–A8, kategori C1–C3, profil provider P3, P5, P6, upload foto dan portofolio P7, P8, pencarian layanan L1, L2, booking B1–B3, status S1–S5, ulasan R1, serta admin AD1–AD11.
+Seluruh endpoint di dokumen ini berstatus `Proposed` sampai direview. Yang sudah diimplementasikan: `GET /api/v1/health`, auth A1–A8, Akun Saya M1–M4, kategori C1–C3, profil provider P3–P10, P12–P14, pencarian layanan L1, L2, booking B1–B4, status S3 dan S5–S7, webhook pembayaran PG1, pendapatan dan pencairan E1–E6, ulasan R1, admin AD1–AD13, serta chat CH1–CH4.
+
+**Perubahan v0.2 (djc-backend#47, 10–11 Desember 2026):** pesanan dibayar di muka lewat payment gateway (saat ini gateway tiruan/mock untuk pengembangan), tanpa langkah terima/tolak penyedia. Pembayaran langsung ke penyedia (COD/transfer/QRIS, P11 dan PY1) dihapus. Spesifikasi teknis lengkap (skema, ledger, job otomatis, skenario uji) ada di [`docs/payment-flow.md`](payment-flow.md); kontrak ini memuat bentuk request dan respons yang dipakai frontend.
 
 ---
 
@@ -59,21 +61,32 @@ Error:
 | ---- | --------------------- | -------------------------------------------------------------- |
 | 400  | `VALIDATION_ERROR`    | Field wajib kosong, format salah, nilai di luar aturan         |
 | 400  | `INVALID_JSON`        | Body bukan JSON valid                                          |
+| 400  | `OTP_INVALID`         | Kode OTP rekening salah (E6), pesan memuat sisa percobaan      |
+| 400  | `AMOUNT_MISMATCH`     | Nominal notifikasi gateway beda dengan tagihan (PG1)           |
 | 401  | `UNAUTHENTICATED`     | Belum login atau token tidak valid/kedaluwarsa                 |
 | 401  | `INVALID_CREDENTIALS` | Email atau password salah                                      |
+| 401  | `INVALID_SIGNATURE`   | Tanda tangan notifikasi gateway tidak valid (PG1)              |
 | 403  | `FORBIDDEN`           | Peran tidak sesuai atau bukan pemilik data                     |
 | 403  | `ACCOUNT_SUSPENDED`   | Akun `suspended` mencoba aksi tulis                            |
 | 404  | `NOT_FOUND`           | Data tidak ada, atau ada tetapi tidak boleh dilihat pemanggil  |
 | 409  | `CONFLICT`            | Data bentrok, mis. email sudah terdaftar, review sudah ada     |
 | 409  | `INVALID_TRANSITION`  | Transisi status booking tidak diizinkan dari status sekarang   |
+| 409  | `PAYMENT_EXPIRED`     | Batas bayar pesanan sudah lewat (B4)                           |
+| 409  | `PAYMENT_NOT_FOUND`   | Refund admin, tetapi pembayaran sukses tidak ditemukan (AD13)  |
 | 410  | `TOKEN_EXPIRED`       | Tautan reset kata sandi rusak, kedaluwarsa, atau sudah dipakai |
+| 410  | `OTP_EXPIRED`         | Kode OTP rekening sudah lewat 10 menit (E6)                    |
+| 422  | `PAYOUT_REJECTED`     | Pencairan ditolak aturan saldo/rekening (E4), lihat `details`  |
 | 413  | `PAYLOAD_TOO_LARGE`   | Body terlalu besar                                             |
-| 429  | `TOO_MANY_REQUESTS`   | Terlalu banyak percobaan dari IP yang sama (lihat A2, A5)      |
+| 429  | `TOO_MANY_REQUESTS`   | Terlalu banyak permintaan (lihat A2, A5, dan catatan di bawah) |
+| 429  | `OTP_LOCKED`          | Salah OTP 5 kali; minta kode baru lewat E5 (E6)                |
 | 500  | `INTERNAL_ERROR`      | Kesalahan server                                               |
+| 502  | `GATEWAY_ERROR`       | Payment gateway gagal memproses refund (AD13)                  |
 | 503  | `SERVICE_UNAVAILABLE` | Layanan pendukung belum tersedia, mis. email reset (A5)        |
 | 503  | –                     | Health check saat database tidak terhubung                     |
 
 Untuk data yang tidak boleh dilihat (mis. booking milik orang lain), API mengembalikan **404**, bukan 403, agar keberadaan data tidak bocor.
+
+Batas umum seluruh `/api/v1`: jendela 15 menit, 300 permintaan per IP untuk tamu dan 600 per akun untuk pengguna yang login (dihitung per akun, bukan per IP, supaya polling halaman menunggu pembayaran tidak menabrak pengguna lain di jaringan yang sama). Login dan reset kata sandi tetap punya batas per IP sendiri (A2, A5).
 
 ### 1.4 Autentikasi (usulan untuk STK-04)
 
@@ -111,64 +124,76 @@ Aturan akun suspended mengikuti data model: tetap bisa login dan membaca data mi
 
 ## 2. Ringkasan endpoint core flow
 
-| #    | Method | Path                            | Peran                | Flow             | Status implementasi |
-| ---- | ------ | ------------------------------- | -------------------- | ---------------- | ------------------- |
-| H1   | GET    | `/health`                       | Publik               | Monitoring       | Sudah ada           |
-| A1   | POST   | `/auth/register`                | Publik               | Akun             | Sudah ada           |
-| A2   | POST   | `/auth/login`                   | Publik               | Akun             | Sudah ada           |
-| A3   | POST   | `/auth/logout`                  | Login                | Akun             | Sudah ada           |
-| A4   | GET    | `/auth/me`                      | Login                | Akun             | Sudah ada           |
-| A5   | POST   | `/auth/password/forgot`         | Publik               | Akun             | Sudah ada           |
-| A6   | POST   | `/auth/password/reset`          | Publik               | Akun             | Sudah ada           |
-| A7   | GET    | `/auth/google`                  | Publik               | Akun             | Sudah ada           |
-| A7   | GET    | `/auth/google/callback`         | Publik (dari Google) | Akun             | Sudah ada           |
-| A8   | POST   | `/auth/google`                  | Publik               | Akun             | Sudah ada           |
-| M1   | PATCH  | `/me`                           | Login (aktif)        | Akun Saya        | Sudah ada           |
-| M2   | PUT    | `/me/password`                  | Login (aktif)        | Akun Saya        | Sudah ada           |
-| M3   | PUT    | `/me/photo`                     | Login (aktif)        | Akun Saya        | Sudah ada           |
-| M3   | DELETE | `/me/photo`                     | Login (aktif)        | Akun Saya        | Sudah ada           |
-| M4   | GET    | `/me/addresses`                 | Login                | Akun Saya, Pesan | Sudah ada           |
-| M4   | POST   | `/me/addresses`                 | Login (aktif)        | Akun Saya, Pesan | Sudah ada           |
-| M4   | PATCH  | `/me/addresses/:id`             | Login (aktif)        | Akun Saya        | Sudah ada           |
-| M4   | DELETE | `/me/addresses/:id`             | Login (aktif)        | Akun Saya        | Sudah ada           |
-| C1   | GET    | `/categories`                   | Publik               | Search           | Sudah ada           |
-| C2   | POST   | `/admin/categories`             | Admin                | Kelola kategori  | Sudah ada           |
-| C3   | PUT    | `/admin/categories/:id`         | Admin                | Kelola kategori  | Sudah ada           |
-| P1   | GET    | `/providers`                    | Publik               | Search           | Proposed            |
-| P2   | GET    | `/providers/map`                | Publik               | Location         | Proposed            |
-| P3   | GET    | `/providers/:id`                | Publik               | Provider         | Sudah ada           |
-| P5   | GET    | `/provider/profile`             | Provider             | Profil provider  | Sudah ada           |
-| P5   | PUT    | `/provider/profile`             | Provider             | Profil provider  | Sudah ada           |
-| P6   | GET    | `/provider/availability`        | Provider             | Profil provider  | Sudah ada           |
-| P6   | PUT    | `/provider/availability`        | Provider             | Profil provider  | Sudah ada           |
-| P7   | PUT    | `/provider/photo`               | Provider             | Profil provider  | Sudah ada           |
-| P8   | GET    | `/provider/portfolio`           | Provider             | Profil provider  | Sudah ada           |
-| P8   | POST   | `/provider/portfolio`           | Provider             | Profil provider  | Sudah ada           |
-| P8   | DELETE | /provider/portfolio/:id         | Provider             | Profil provider  | Sudah ada           |
-| P9   | GET    | `/provider/services`            | Provider             | Katalog provider | Sudah ada           |
-| P9   | POST   | `/provider/services`            | Provider             | Katalog provider | Sudah ada           |
-| P9   | GET    | /provider/services/:id          | Provider             | Katalog provider | Sudah ada           |
-| P9   | PUT    | /provider/services/:id          | Provider             | Katalog provider | Sudah ada           |
-| P9   | PUT    | `/provider/services/active`     | Provider             | Katalog provider | Sudah ada           |
-| P11  | GET    | `/provider/payment-accounts`    | Provider             | Pembayaran       | Sudah ada           |
-| P11  | POST   | `/provider/payment-accounts`    | Provider             | Pembayaran       | Sudah ada           |
-| P11  | DELETE | /provider/payment-accounts/:id  | Provider             | Pembayaran       | Sudah ada           |
-| P12  | PUT    | `/provider/nik`                 | Provider             | Verifikasi mitra | Sudah ada           |
-| P4   | GET    | `/providers/:id/reviews`        | Publik               | Provider, Review | Sudah ada           |
-| P10  | GET    | `/provider/reviews`             | Provider             | Dasbor provider  | Sudah ada           |
-| L1   | GET    | `/services`                     | Publik               | Search           | Sudah ada           |
-| L2   | GET    | `/services/:id`                 | Publik               | Search, Booking  | Sudah ada           |
-| B1   | POST   | `/bookings`                     | Customer             | Booking          | Sudah ada           |
-| B2   | GET    | `/bookings`                     | Customer, Provider   | Booking          | Sudah ada           |
-| B3   | GET    | `/bookings/:id`                 | Pihak booking, Admin | Booking          | Sudah ada           |
-| S1   | POST   | `/bookings/:id/accept`          | Provider             | Status booking   | Sudah ada           |
-| S2   | POST   | `/bookings/:id/reject`          | Provider             | Status booking   | Sudah ada           |
-| S3   | POST   | `/bookings/:id/start`           | Provider             | Status booking   | Sudah ada           |
-| S4   | POST   | `/bookings/:id/complete`        | Provider             | Status booking   | Sudah ada           |
-| S5   | POST   | `/bookings/:id/cancel`          | Customer, Provider   | Status booking   | Sudah ada           |
-| PY1  | POST   | `/bookings/:id/confirm-payment` | Provider             | Pembayaran       | Sudah ada           |
-| AD12 | GET    | `/admin/providers/:id/nik`      | Admin                | Verifikasi mitra | Sudah ada           |
-| R1   | POST   | `/bookings/:id/review`          | Customer             | Review           | Sudah ada           |
+| #    | Method | Path                                     | Peran                               | Flow             | Status implementasi      |
+| ---- | ------ | ---------------------------------------- | ----------------------------------- | ---------------- | ------------------------ |
+| H1   | GET    | `/health`                                | Publik                              | Monitoring       | Sudah ada                |
+| A1   | POST   | `/auth/register`                         | Publik                              | Akun             | Sudah ada                |
+| A2   | POST   | `/auth/login`                            | Publik                              | Akun             | Sudah ada                |
+| A3   | POST   | `/auth/logout`                           | Login                               | Akun             | Sudah ada                |
+| A4   | GET    | `/auth/me`                               | Login                               | Akun             | Sudah ada                |
+| A5   | POST   | `/auth/password/forgot`                  | Publik                              | Akun             | Sudah ada                |
+| A6   | POST   | `/auth/password/reset`                   | Publik                              | Akun             | Sudah ada                |
+| A7   | GET    | `/auth/google`                           | Publik                              | Akun             | Sudah ada                |
+| A7   | GET    | `/auth/google/callback`                  | Publik (dari Google)                | Akun             | Sudah ada                |
+| A8   | POST   | `/auth/google`                           | Publik                              | Akun             | Sudah ada                |
+| M1   | PATCH  | `/me`                                    | Login (aktif)                       | Akun Saya        | Sudah ada                |
+| M2   | PUT    | `/me/password`                           | Login (aktif)                       | Akun Saya        | Sudah ada                |
+| M3   | PUT    | `/me/photo`                              | Login (aktif)                       | Akun Saya        | Sudah ada                |
+| M3   | DELETE | `/me/photo`                              | Login (aktif)                       | Akun Saya        | Sudah ada                |
+| M4   | GET    | `/me/addresses`                          | Login                               | Akun Saya, Pesan | Sudah ada                |
+| M4   | POST   | `/me/addresses`                          | Login (aktif)                       | Akun Saya, Pesan | Sudah ada                |
+| M4   | PATCH  | `/me/addresses/:id`                      | Login (aktif)                       | Akun Saya        | Sudah ada                |
+| M4   | DELETE | `/me/addresses/:id`                      | Login (aktif)                       | Akun Saya        | Sudah ada                |
+| C1   | GET    | `/categories`                            | Publik                              | Search           | Sudah ada                |
+| C2   | POST   | `/admin/categories`                      | Admin                               | Kelola kategori  | Sudah ada                |
+| C3   | PUT    | `/admin/categories/:id`                  | Admin                               | Kelola kategori  | Sudah ada                |
+| P1   | GET    | `/providers`                             | Publik                              | Search           | Proposed                 |
+| P2   | GET    | `/providers/map`                         | Publik                              | Location         | Proposed                 |
+| P3   | GET    | `/providers/:id`                         | Publik                              | Provider         | Sudah ada                |
+| P5   | GET    | `/provider/profile`                      | Provider                            | Profil provider  | Sudah ada                |
+| P5   | PUT    | `/provider/profile`                      | Provider                            | Profil provider  | Sudah ada                |
+| P6   | GET    | `/provider/availability`                 | Provider                            | Profil provider  | Sudah ada                |
+| P6   | PUT    | `/provider/availability`                 | Provider                            | Profil provider  | Sudah ada                |
+| P7   | PUT    | `/provider/photo`                        | Provider                            | Profil provider  | Sudah ada                |
+| P8   | GET    | `/provider/portfolio`                    | Provider                            | Profil provider  | Sudah ada                |
+| P8   | POST   | `/provider/portfolio`                    | Provider                            | Profil provider  | Sudah ada                |
+| P8   | DELETE | `/provider/portfolio/:id`                | Provider                            | Profil provider  | Sudah ada                |
+| P9   | GET    | `/provider/services`                     | Provider                            | Katalog provider | Sudah ada                |
+| P9   | POST   | `/provider/services`                     | Provider                            | Katalog provider | Sudah ada                |
+| P9   | GET    | `/provider/services/:id`                 | Provider                            | Katalog provider | Sudah ada                |
+| P9   | PUT    | `/provider/services/:id`                 | Provider                            | Katalog provider | Sudah ada                |
+| P9   | PUT    | `/provider/services/active`              | Provider                            | Katalog provider | Sudah ada                |
+| P12  | PUT    | `/provider/nik`                          | Provider                            | Verifikasi mitra | Sudah ada                |
+| P13  | GET    | `/providers/:id/booked-slots`            | Publik                              | Booking          | Sudah ada                |
+| P14  | POST   | `/provider/verification/resubmit`        | Provider                            | Verifikasi mitra | Sudah ada                |
+| P4   | GET    | `/providers/:id/reviews`                 | Publik                              | Provider, Review | Sudah ada                |
+| P10  | GET    | `/provider/reviews`                      | Provider                            | Dasbor provider  | Sudah ada                |
+| L1   | GET    | `/services`                              | Publik                              | Search           | Sudah ada                |
+| L2   | GET    | `/services/:id`                          | Publik                              | Search, Booking  | Sudah ada                |
+| B1   | POST   | `/bookings`                              | Customer                            | Booking          | Sudah ada                |
+| B2   | GET    | `/bookings`                              | Customer, Provider                  | Booking          | Sudah ada                |
+| B3   | GET    | `/bookings/:id`                          | Pihak booking, Admin                | Booking          | Sudah ada                |
+| B4   | POST   | `/bookings/:id/pay`                      | Customer                            | Pembayaran       | Sudah ada                |
+| PG1  | POST   | `/payments/webhook`                      | Payment gateway (tanda tangan HMAC) | Pembayaran       | Sudah ada (gateway mock) |
+| S3   | POST   | `/bookings/:id/start`                    | Provider                            | Status booking   | Sudah ada                |
+| S6   | POST   | `/bookings/:id/finish`                   | Provider                            | Status booking   | Sudah ada                |
+| S7   | POST   | `/bookings/:id/confirm`                  | Customer                            | Status booking   | Sudah ada                |
+| S5   | POST   | `/bookings/:id/cancel`                   | Customer, Provider                  | Status booking   | Sudah ada                |
+| E1   | GET    | `/provider/earnings/summary`             | Provider                            | Pendapatan       | Sudah ada                |
+| E2   | GET    | `/provider/earnings/transactions`        | Provider                            | Pendapatan       | Sudah ada                |
+| E3   | GET    | `/provider/earnings/bookings/:bookingId` | Provider                            | Pendapatan       | Sudah ada                |
+| E4   | POST   | `/provider/payouts`                      | Provider                            | Pencairan        | Sudah ada                |
+| E4   | GET    | `/provider/payouts`                      | Provider                            | Pencairan        | Sudah ada                |
+| E5   | GET    | `/provider/bank-account`                 | Provider                            | Pencairan        | Sudah ada                |
+| E5   | POST   | `/provider/bank-account`                 | Provider                            | Pencairan        | Sudah ada                |
+| E6   | POST   | `/provider/bank-account/verify-otp`      | Provider                            | Pencairan        | Sudah ada                |
+| AD12 | GET    | `/admin/providers/:id/nik`               | Admin                               | Verifikasi mitra | Sudah ada                |
+| AD13 | POST   | `/admin/bookings/:id/refund`             | Admin                               | Pembayaran       | Sudah ada                |
+| R1   | POST   | `/bookings/:id/review`                   | Customer                            | Review           | Sudah ada                |
+
+Dihapus pada v0.2 (alur bayar di muka): S1 `POST /bookings/:id/accept`, S2 `POST /bookings/:id/reject`, S4 `POST /bookings/:id/complete`, PY1 `POST /bookings/:id/confirm-payment`, dan P11 `/provider/payment-accounts`. Path lama tidak lagi terdaftar dan dijawab `404`.
+
+Endpoint simulasi pengembangan `/dev/sim/*` tidak termasuk kontrak ini (lihat bagian 7a dan `docs/payment-flow.md` §10).
 
 Semua path di bawah ditulis relatif terhadap `/api/v1`.
 
@@ -918,19 +943,9 @@ Body `{ "is_active": false }` mengubah semua layanan milik provider sekaligus; t
 
 Sukses `200`: `{ "changed": 3, "items": [ …daftar layanan seperti GET /provider/services ] }`.
 
-### P11 `/provider/payment-accounts` (rekening, e-wallet, QRIS)
+### P11 `/provider/payment-accounts` (dihapus pada v0.2)
 
-Tujuan pembayaran milik provider untuk metode `transfer`/`qris` (bagian 7a). Paling banyak 5. Tidak pernah tampil di profil publik.
-
-`POST` body salah satu dari:
-
-| `type`    | Field lain                                                                                                       |
-| --------- | ---------------------------------------------------------------------------------------------------------------- |
-| `bank`    | `provider_name` (mis. "BCA", 2–50), `account_number` (6–30 angka; spasi/strip dibuang), `account_holder` (2–100) |
-| `ewallet` | sama dengan `bank` (mis. "DANA", nomor HP)                                                                       |
-| `qris`    | `image` (data URI seperti P7, maks 5 MB), `provider_name` opsional (default "QRIS")                              |
-
-Sukses `201`: objek `{ id, type, provider_name, account_number, account_holder, qris_image_url, created_at, updated_at }`. `GET` mengembalikan daftar; `DELETE /provider/payment-accounts/:id` menghapus milik sendiri (gambar QRIS ikut dihapus dari Cloudinary). Error: `400 VALIDATION_ERROR`, `404 NOT_FOUND`, `409 CONFLICT` (sudah 5), `503 SERVICE_UNAVAILABLE` (upload QRIS gagal).
+Tujuan pembayaran milik penyedia (rekening, e-wallet, QRIS) untuk pembayaran langsung sudah dihapus beserta tabelnya. Penyedia kini hanya menyimpan **rekening pencairan** lewat E5–E6 (bagian 8a), dan pelanggan selalu membayar lewat aplikasi (B4).
 
 ### P12 `PUT /provider/nik`
 
@@ -939,6 +954,22 @@ Provider mengisi atau memperbarui NIK untuk verifikasi admin. Body `{ "nik": "32
 Sukses `200`: `{ "has_nik": true, "nik_masked": "3275••••••••0001", "nik_submitted_at": "…" }`. `GET /provider/profile` berisi `has_nik`, `nik_masked` (bila sudah diisi, contoh `"3275••••••••0001"`), dan `nik_submitted_at` (tanpa nilai NIK mentah/hash/ciphertext). Error: `400 VALIDATION_ERROR` (bukan 16 digit angka), `409 CONFLICT` (NIK sudah dipakai akun penyedia lain atau akun sudah berstatus `verified`).
 
 Admin: `GET /admin/providers` berisi `has_nik` dan `nik_submitted_at`; `GET /admin/providers/:id/nik` (AD12) mendekripsi dan mengembalikan `{ "nik": "3275011205950001", "submitted_at": "…" }` dengan `Cache-Control: no-store, private`. Setiap penayangan yang berhasil dicatat `view_provider_nik` di jejak audit. Error: `404 NOT_FOUND` (belum mengisi NIK), `503 SERVICE_UNAVAILABLE` (gagal dekripsi). `PUT /admin/providers/:id/verify` dengan `verified` ditolak `400` jika NIK belum diisi.
+
+### P13 `GET /providers/:id/booked-slots`
+
+Publik. Query wajib `date` (`YYYY-MM-DD`). Mengembalikan rentang jam yang sudah terisi pada tanggal itu supaya form booking tidak menawarkan jam penuh:
+
+```json
+{ "data": [{ "start_time": "09:00", "end_time": "11:00" }] }
+```
+
+Yang dihitung terisi: pesanan `paid`, `in_progress`, dan `pending_payment` yang batas bayarnya belum lewat (aturan yang sama dengan cek bentrok di B1). Tidak ada data pelanggan di respons. Penyedia yang tidak publik (belum `verified` atau akunnya nonaktif) dan id bukan UUID → `404 NOT_FOUND`; format tanggal salah → `400 VALIDATION_ERROR`.
+
+### P14 `POST /provider/verification/resubmit`
+
+Penyedia yang berstatus `rejected` mengajukan verifikasi ulang setelah memperbaiki datanya. Body kosong. Syaratnya sama dengan saat admin menyetujui (AD3): NIK sudah diisi (P12), `address_detail` terisi, dan titik lokasi peta ada.
+
+Sukses `200`: profil seperti `GET /provider/profile`, dengan `verification_status` kembali `pending`. Error: `400 VALIDATION_ERROR` ("Lengkapi NIK, alamat lengkap, titik lokasi peta sebelum mengajukan verifikasi ulang.", hanya bagian yang belum ada), `409 CONFLICT` (profil tidak sedang `rejected`). Selama berstatus `rejected`, `GET /provider/profile` memuat `rejection_note` (alasan penolakan terakhir dari admin) supaya penyedia tahu apa yang harus diperbaiki; setelah pengajuan ulang nilainya `null`.
 
 ### P4 `GET /providers/:id/reviews`
 
@@ -979,23 +1010,24 @@ Provider membaca riwayat ulasannya sendiri untuk dasbor (FR-PROV-11, issue #42),
 
 ## 7. Booking
 
-Field kontak dan alamat di respons booking mengikuti **access matrix** di `data-model.md`. Ringkasnya, serializer server mengisi atau mengosongkan field berikut menurut status dan siapa yang meminta:
+Field kontak dan alamat di respons booking mengikuti **access matrix** di `data-model.md`, disesuaikan dengan status alur bayar di muka. Serializer server mengisi atau mengosongkan field berikut menurut status dan siapa yang meminta:
 
-| Field respons                                                                        | `requested`                     | `accepted`, `in_progress` | `completed`, `rejected`, `cancelled`                                 |
-| ------------------------------------------------------------------------------------ | ------------------------------- | ------------------------- | -------------------------------------------------------------------- |
-| `customer.name` (dilihat provider)                                                   | Nama depan + inisial            | Nama lengkap              | Nama lengkap jika pernah `accepted`, selain itu nama depan + inisial |
-| `customer.phone` / `provider.phone` (untuk lawan transaksi)                          | `null`                          | Terisi                    | `null`                                                               |
-| `location.address`, `location.lat`, `location.lng` (`at_customer`, dilihat provider) | `null`, hanya `location.area`   | Terisi                    | `null`, hanya `location.area`                                        |
-| `provider.address_detail` (`at_provider`, dilihat customer)                          | `null`, hanya `city`/`district` | Terisi                    | `null`                                                               |
+| Field respons                                                                        | `pending_payment`               | `paid`, `in_progress` | `completed`, `expired`, `cancelled`, `refunded`                  |
+| ------------------------------------------------------------------------------------ | ------------------------------- | --------------------- | ---------------------------------------------------------------- |
+| `customer.name` (dilihat provider)                                                   | Nama depan + inisial            | Nama lengkap          | Nama lengkap jika pernah `paid`, selain itu nama depan + inisial |
+| `customer.phone` / `provider.phone` (untuk lawan transaksi)                          | `null`                          | Terisi                | `null`                                                           |
+| `location.address`, `location.lat`, `location.lng` (`at_customer`, dilihat provider) | `null`, hanya `location.area`   | Terisi                | `null`, hanya `location.area`                                    |
+| `provider.address_detail` (`at_provider`, dilihat customer)                          | `null`, hanya `city`/`district` | Terisi                | `null`                                                           |
+| `price.commission`, `price.net`                                                      | Provider dan admin              | Provider dan admin    | Provider dan admin (customer selalu `null`)                      |
 
 ### B1 `POST /bookings`
 
-|             |                                     |
-| ----------- | ----------------------------------- |
-| Tujuan      | Customer membuat permintaan booking |
-| Peran       | Customer (`active`)                 |
-| Requirement | FR-CUST-06, FR-CUST-07, US-CUST-05  |
-| Layar       | Form booking dari `/provider/:id`   |
+|             |                                                   |
+| ----------- | ------------------------------------------------- |
+| Tujuan      | Customer membuat pesanan yang menunggu pembayaran |
+| Peran       | Customer (`active`)                               |
+| Requirement | FR-CUST-06, FR-CUST-07, US-CUST-05                |
+| Layar       | Form booking dari `/provider/:id`                 |
 
 Request body:
 
@@ -1005,12 +1037,13 @@ Request body:
 | `scheduled_date`               | `YYYY-MM-DD`                   | ya                 | Tanggal yang benar-benar ada (mis. `2026-02-30` ditolak), tidak di masa lalu, paling jauh 90 hari dari hari ini (WIB)                                                                                                      |
 | `start_time`                   | `HH:mm`                        | ya                 | Di dalam slot `provider_availability` hari tersebut dan pesanan selesai paling lambat di akhir slot (jam mulai + `quantity` jam; selain hourly dihitung 1 jam); jika tanggalnya hari ini, tidak sebelum jam sekarang (WIB) |
 | `service_mode`                 | `at_customer` \| `at_provider` | ya                 | Diizinkan oleh `services.service_mode`                                                                                                                                                                                     |
-| `quantity`                     | number                         | jika hourly        | Jam, ≥ `min_hours`; selain hourly selalu 1                                                                                                                                                                                 |
-| `location_area`                | string                         | jika `at_customer` | Kecamatan dan kota                                                                                                                                                                                                         |
-| `location_address`             | string                         | jika `at_customer` | Alamat lengkap                                                                                                                                                                                                             |
-| `location_lat`, `location_lng` | number                         | jika `at_customer` | Titik pin peta lokasi customer; dipakai penyedia untuk navigasi (`location.navigation_url` di B3)                                                                                                                          |
+| `quantity`                     | number                         | jika hourly        | Jam, kelipatan 0,5, ≥ `min_hours`; selain hourly selalu 1                                                                                                                                                                  |
+| `location_area`                | string                         | jika `at_customer` | Kecamatan dan kota, 3–100 karakter                                                                                                                                                                                         |
+| `location_address`             | string                         | jika `at_customer` | Alamat lengkap, 5–500 karakter                                                                                                                                                                                             |
+| `location_lat`, `location_lng` | number                         | jika `at_customer` | Titik pin peta lokasi customer, dikirim berpasangan; dipakai penyedia untuk navigasi (`location.navigation_url` di B3)                                                                                                     |
 | `customer_note`                | string                         | tidak              | Maks 500 karakter                                                                                                                                                                                                          |
-| `payment_method`               | `cod` \| `transfer` \| `qris`  | tidak              | Default `cod`. `transfer` butuh rekening bank/e-wallet penyedia, `qris` butuh QRIS penyedia (P11); jika belum ada → 400 di `payment_method`                                                                                |
+
+Field `payment_method` dari v0.1 sudah tidak dipakai; semua pesanan dibayar lewat aplikasi (B4).
 
 ```json
 {
@@ -1021,24 +1054,26 @@ Request body:
   "quantity": 3,
   "location_area": "Bekasi Timur, Kota Bekasi",
   "location_address": "Jl. Melati No. 10, RT 02/RW 05",
+  "location_lat": -6.2486,
+  "location_lng": 107.0141,
   "customer_note": "Rumah pagar hijau."
 }
 ```
 
-Server mengisi `code`, `provider_id`, `pricing_type_snapshot`, `unit_price_snapshot`, `estimated_total`, dan menulis baris pertama `booking_status_history`. Klien tidak boleh mengirim field tersebut.
+Server mengisi `code`, `provider_id`, `pricing_type_snapshot`, `unit_price_snapshot`, `estimated_total`, `price_total` (= `estimated_total`), `commission_amount` (10% dari total, dibulatkan), `payment_due_at` (sekarang + 30 menit), dan menulis baris pertama `booking_status_history`. Klien tidak boleh mengirim field tersebut. Harga "mulai dari" dan "per jam" dibayar sebesar estimasi di muka, dan nilai itu menjadi total final.
 
-Sukses `201`: objek booking seperti B3.
+Sukses `201`: objek booking seperti B3 dengan `status: "pending_payment"` dan `allowed_actions: ["pay", "cancel"]`. Lanjutkan dengan B4 untuk mendapat tautan bayar.
 
 Error:
 
-| HTTP | `code`              | Contoh pesan                                                                                                                                                                                                    |
-| ---- | ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 400  | `VALIDATION_ERROR`  | "Jam yang dipilih berada di luar jam operasional penyedia." / "Minimal 2 jam untuk layanan ini." / "Jam yang dipilih sudah lewat." / "Durasi pesanan melewati jam operasional penyedia (tutup pukul 16:00)."    |
-| 401  | `UNAUTHENTICATED`   | "Silakan masuk dengan akun Customer untuk memesan layanan ini."                                                                                                                                                 |
-| 403  | `FORBIDDEN`         | Pemanggil bukan customer                                                                                                                                                                                        |
-| 403  | `ACCOUNT_SUSPENDED` | "Akun Anda sedang ditangguhkan."                                                                                                                                                                                |
-| 404  | `NOT_FOUND`         | Layanan tidak ada, nonaktif, atau provider tidak publik                                                                                                                                                         |
-| 409  | `CONFLICT`          | "Anda sudah punya pesanan aktif ke penyedia ini di jam yang sama." (customer yang sama, booking aktif bertabrakan) / "Jam ini sudah terisi pesanan lain. Silakan pilih jam lain." (jam sudah diterima provider) |
+| HTTP | `code`              | Contoh pesan                                                                                                                                                                                                                                             |
+| ---- | ------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 400  | `VALIDATION_ERROR`  | "Jam yang dipilih berada di luar jam operasional penyedia." / "Minimal 2 jam untuk layanan ini." / "Jam yang dipilih sudah lewat." / "Durasi pesanan melewati jam operasional penyedia (tutup pukul 16:00)."                                             |
+| 401  | `UNAUTHENTICATED`   | "Silakan masuk dengan akun Customer untuk memesan layanan ini."                                                                                                                                                                                          |
+| 403  | `FORBIDDEN`         | Pemanggil bukan customer                                                                                                                                                                                                                                 |
+| 403  | `ACCOUNT_SUSPENDED` | "Akun Anda sedang ditangguhkan."                                                                                                                                                                                                                         |
+| 404  | `NOT_FOUND`         | Layanan tidak ada, nonaktif, atau provider tidak publik                                                                                                                                                                                                  |
+| 409  | `CONFLICT`          | "Anda sudah punya pesanan aktif ke penyedia ini di jam yang sama." (customer yang sama) / "Jam ini sudah terisi pesanan lain. Silakan pilih jam lain." (jam dipegang pesanan `paid`, `in_progress`, atau `pending_payment` yang belum lewat batas bayar) |
 
 ### B2 `GET /bookings`
 
@@ -1049,9 +1084,9 @@ Error:
 | Requirement | FR-CUST-08, FR-PROV-07                                                               |
 | Layar       | Riwayat pesanan customer, dasbor pesanan provider                                    |
 
-Query: `status` (opsional, bisa koma: `requested,accepted`), `page`, `limit` (default 12, maks 50). Urut `scheduled_date` lalu `start_time` terbaru. `meta` berbentuk `{ page, limit, total_items, total_pages }`, sama dengan L1.
+Query: `status` (opsional, bisa koma: `paid,in_progress`; nilai: `pending_payment`, `paid`, `in_progress`, `completed`, `expired`, `cancelled`, `refunded`), `page`, `limit` (default 12, maks 50). Urut `scheduled_date` lalu `start_time` terbaru. `meta` berbentuk `{ page, limit, total_items, total_pages }`, sama dengan L1.
 
-Sukses `200`: array ringkas booking (tanpa riwayat status) + `meta`. Field kontak mengikuti access matrix.
+Sukses `200`: array booking (tanpa `history`) + `meta`. Field kontak mengikuti access matrix. Dasbor penyedia biasanya memfilter `paid,in_progress` karena pesanan `pending_payment` belum dibayar.
 
 ### B3 `GET /bookings/:id`
 
@@ -1062,14 +1097,14 @@ Sukses `200`: array ringkas booking (tanpa riwayat status) + `meta`. Field konta
 | Requirement | FR-CUST-08, FR-CUST-10, US-CUST-06         |
 | Layar       | Detail pesanan customer dan provider       |
 
-Contoh sukses `200`, dilihat customer saat status `accepted`, mode `at_customer`:
+Contoh sukses `200`, dilihat customer saat status `paid`, mode `at_customer`:
 
 ```json
 {
   "data": {
     "id": "b1…",
-    "code": "DJC-0001",
-    "status": "accepted",
+    "code": "DJC-48GKDX22",
+    "status": "paid",
     "service": {
       "id": "s5…",
       "title": "Bersih-bersih rumah",
@@ -1094,8 +1129,9 @@ Contoh sukses `200`, dilihat customer saat status `accepted`, mode `at_customer`
     "location": {
       "area": "Bekasi Timur, Kota Bekasi",
       "address": "Jl. Melati No. 10, RT 02/RW 05",
-      "lat": null,
-      "lng": null
+      "lat": -6.2486,
+      "lng": 107.0141,
+      "navigation_url": null
     },
     "customer_note": "Rumah pagar hijau.",
     "pricing_type_snapshot": "hourly",
@@ -1104,107 +1140,228 @@ Contoh sukses `200`, dilihat customer saat status `accepted`, mode `at_customer`
     "estimated_total": 120000,
     "actual_quantity": null,
     "final_total": null,
+    "price": { "total": 120000, "commission": null, "net": null },
+    "payment": {
+      "due_at": "2026-10-12T03:30:00.000Z",
+      "paid_at": "2026-10-12T03:05:00.000Z",
+      "refunded_at": null,
+      "pay_url": null
+    },
+    "provider_done_at": null,
+    "confirm_due_at": null,
+    "completed_at": null,
     "cancelled_by": null,
     "status_reason": null,
+    "allowed_actions": ["cancel"],
     "can_review": false,
+    "created_at": "2026-10-12T03:00:00.000Z",
     "history": [
       {
         "from_status": null,
-        "to_status": "requested",
+        "to_status": "pending_payment",
         "changed_by_role": "customer",
         "reason": null,
         "created_at": "2026-10-12T03:00:00.000Z"
       },
       {
-        "from_status": "requested",
-        "to_status": "accepted",
-        "changed_by_role": "provider",
+        "from_status": "pending_payment",
+        "to_status": "paid",
+        "changed_by_role": "system",
         "reason": null,
-        "created_at": "2026-10-12T05:00:00.000Z"
+        "created_at": "2026-10-12T03:05:00.000Z"
       }
-    ]
+    ],
+    "server_now": "2026-10-12T03:10:00.000Z"
   }
 }
 ```
+
+Field yang ditambahkan pada v0.2:
+
+| Field                 | Isi                                                                                                                                                                |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `price`               | `total` = nominal yang dibayar pelanggan. `commission` (komisi platform) dan `net` (pendapatan penyedia) hanya untuk provider dan admin; customer menerima `null`. |
+| `payment.due_at`      | Batas bayar (30 menit sejak pesanan dibuat).                                                                                                                       |
+| `payment.paid_at`     | Waktu notifikasi bayar sukses diterima.                                                                                                                            |
+| `payment.refunded_at` | Waktu dana dikembalikan (status `refunded`).                                                                                                                       |
+| `payment.pay_url`     | Hanya untuk customer saat `pending_payment` dan ada tagihan yang masih berlaku; selain itu `null`. Tagihan dibuat lewat B4.                                        |
+| `provider_done_at`    | Waktu penyedia menandai pekerjaan selesai (S6).                                                                                                                    |
+| `confirm_due_at`      | Batas konfirmasi pelanggan (24 jam sejak S6); lewat batas, sistem mengonfirmasi otomatis.                                                                          |
+| `completed_at`        | Waktu pesanan selesai (S7 atau konfirmasi otomatis).                                                                                                               |
+| `allowed_actions`     | Aksi yang boleh dilakukan pemanggil saat ini (lihat bagian 8). Frontend menampilkan tombol hanya dari daftar ini.                                                  |
+| `server_now`          | Jam server saat respons dibuat. Dipakai frontend untuk hitung mundur batas bayar, supaya tidak bergantung pada jam perangkat.                                      |
+
+Saat pesanan selesai, `final_total` = `price_total`; untuk layanan per jam, `actual_quantity` = `quantity` yang dibayar.
 
 Admin boleh melihat detail booking mana pun (hanya baca). Error: `401 UNAUTHENTICATED`, `404 NOT_FOUND` (termasuk booking milik orang lain dan id bukan UUID).
 
-**Status implementasi (BE-07):** access matrix di awal bagian 7 sudah diterapkan di B1, B2, dan B3 (daftar dan detail memakai aturan yang sama). Telepon customer dan provider, alamat customer (`location.address`, `lat`, `lng` untuk `at_customer`), dan `provider.address_detail` (untuk `at_provider`) hanya terisi untuk **lawan transaksi** saat status `accepted` atau `in_progress`; saat `requested`, `completed`, `rejected`, dan `cancelled` berisi `null`. Nama customer untuk provider: nama depan + inisial saat `requested`, nama lengkap setelah pernah `accepted`. Data milik sendiri selalu terlihat oleh pemiliknya (customer melihat alamat yang ia isi, provider melihat teleponnya sendiri). **Admin tidak melihat kontak maupun alamat** di endpoint ini (default paling aman). Endpoint publik (P3, L1, L2) tidak pernah memuat telepon atau alamat. `can_review` bernilai `true` hanya untuk customer pemilik saat status `completed` dan booking belum diulas (BE-08).
+**Status implementasi:** access matrix di awal bagian 7 diterapkan sama di B1, B2, B3, dan B4. Telepon customer dan provider, alamat customer (`location.address`, `lat`, `lng` untuk `at_customer`), dan `provider.address_detail` (untuk `at_provider`) hanya terisi untuk **lawan transaksi** saat status `paid` atau `in_progress`. Data milik sendiri selalu terlihat oleh pemiliknya. **Admin tidak melihat kontak maupun alamat** di endpoint ini. `location.navigation_url` (link Google Maps ke titik pin customer, tanpa API key) hanya diisi untuk provider selama lokasi customer terbuka. Endpoint publik (P3, P13, L1, L2) tidak pernah memuat telepon atau alamat. `can_review` bernilai `true` hanya untuk customer pemilik saat status `completed` dan booking belum diulas.
 
 ---
 
-### 7a. Pembayaran langsung ke penyedia (tanpa payment gateway)
+### 7a. Pembayaran lewat payment gateway
 
-Keputusan revisi 2026-11-27: aplikasi **tidak** memakai payment gateway berlangganan (Midtrans dll). Uang tidak lewat aplikasi; pelanggan membayar langsung ke penyedia jasa, dan aplikasi hanya mencatat metode serta status lunas.
+Keputusan 10 Desember 2026 (menggantikan pembayaran langsung ke penyedia dari revisi 27 November): pelanggan membayar ke platform lewat payment gateway sebelum pesanan diteruskan ke penyedia. Penyedia menerima pendapatan bersih (total dikurangi komisi 10%) setelah masa tahan, lalu mencairkannya ke rekening (bagian 8a). Untuk pengembangan dan demo dipakai **gateway tiruan** (`PAYMENT_GATEWAY=mock`); server menolak menyala di production bila gateway masih `mock`.
 
-| Metode     | Cara bayar                                       | Data yang dilihat pelanggan              |
-| ---------- | ------------------------------------------------ | ---------------------------------------- |
-| `cod`      | Tunai di tempat saat/sesudah layanan             | —                                        |
-| `transfer` | Transfer ke rekening bank atau e-wallet penyedia | Rekening `bank`/`ewallet` penyedia (P11) |
-| `qris`     | Scan QRIS milik penyedia                         | Gambar QRIS penyedia (P11)               |
+Alur singkat:
 
-B2/B3 berisi objek `payment`:
+1. Customer membuat pesanan (B1) → `pending_payment`.
+2. Customer meminta tautan bayar (B4) dan membuka `pay_url`.
+3. Gateway mengirim notifikasi ke PG1 → pesanan `paid`, atau `expired` bila gagal/kedaluwarsa.
+4. Gateway mengarahkan browser kembali ke `return_url`; frontend membaca ulang B3 (polling) sampai status berubah.
+
+#### B4 `POST /bookings/:id/pay`
+
+Customer pemilik pesanan meminta tagihan pembayaran. Body opsional `{ "return_url": "https://<FRONTEND_URL>/bookings/DJC-…/pembayaran" }`; harus berupa URL frontend aplikasi ini (sama dengan `FRONTEND_URL` atau path di bawahnya), maks 500 karakter. Default `${FRONTEND_URL}/bookings/:code/pembayaran`.
+
+- Hanya saat status `pending_payment` dan batas bayar belum lewat.
+- Tagihan yang masih berlaku dipakai ulang, jadi memanggil B4 berulang tidak membuat tagihan ganda.
+
+Sukses `200`:
 
 ```json
 {
-  "payment": {
-    "method": "transfer",
-    "status": "unpaid",
-    "paid_at": null,
-    "accounts": [
-      {
-        "id": "…",
-        "type": "bank",
-        "provider_name": "BCA",
-        "account_number": "1234567890",
-        "account_holder": "Deni Saputra",
-        "qris_image_url": null
-      }
-    ]
+  "data": {
+    "pay_url": "http://localhost:5000/mock-gateway/pay/inv_…",
+    "expires_at": "2026-10-12T03:30:00.000Z",
+    "booking": { "…": "bentuk B3 tanpa history" }
   }
 }
 ```
 
-- `accounts` hanya diisi di **B3 untuk customer pemilik**, metode bukan `cod`, belum lunas, dan status `accepted`/`in_progress` (aturan buka-tutup yang sama dengan kontak). Selain itu `null`. Hanya tujuan yang cocok dengan metode yang dikirim.
-- `location.navigation_url` (B3, hanya untuk provider saat lokasi customer terbuka): link Google Maps `https://www.google.com/maps/dir/?api=1&destination=<lat>,<lng>` ke titik pin customer. Gratis, tanpa API key.
+Error: `400 VALIDATION_ERROR` (`return_url` bukan URL aplikasi ini), `403 FORBIDDEN` (bukan customer), `404 NOT_FOUND` (pesanan orang lain), `409 INVALID_TRANSITION` (status bukan `pending_payment`), `409 PAYMENT_EXPIRED` ("Batas waktu pembayaran sudah lewat. Silakan pesan ulang.").
 
-#### PY1 `POST /bookings/:id/confirm-payment`
+#### PG1 `POST /payments/webhook`
 
-Provider pemilik booking menandai pembayaran sudah diterima (tunai, transfer, atau QRIS). Body kosong. Juga tersedia sebagai `PUT`.
+Dipanggil payment gateway, tanpa login. Body dibaca mentah (maks 100 KB) dan diverifikasi dengan header `X-Mock-Signature` = hex HMAC-SHA256(`MOCK_GATEWAY_SECRET`, body persis yang dikirim).
 
-- Boleh saat status `accepted`, `in_progress`, atau `completed`; status booking tidak berubah.
-- `payment.status` menjadi `paid` dan `paid_at` diisi.
-- Error: `403 FORBIDDEN` (bukan provider), `404 NOT_FOUND` (booking orang lain), `409 INVALID_TRANSITION` (requested/rejected/cancelled), `409 CONFLICT` ("Pembayaran pesanan ini sudah dikonfirmasi.").
+```json
+{
+  "event_id": "evt_…",
+  "type": "invoice.paid",
+  "invoice_id": "inv_…",
+  "amount": 120000,
+  "occurred_at": "2026-10-12T03:05:00.000Z"
+}
+```
+
+`type` salah satu dari `invoice.paid`, `invoice.failed`, `invoice.expired`, `transfer.succeeded`, `transfer.failed` (dua terakhir untuk pencairan, bagian 8a; membawa `transfer_id` dan, bila gagal, `failure_reason`).
+
+- `invoice.paid` → pesanan `paid`, `paid_at` diisi. `invoice.failed`/`invoice.expired` → pesanan `expired` dan jadwalnya dilepas.
+- Notifikasi dengan `event_id` yang sama hanya diproses sekali; kiriman ulang dijawab `200 { "received": true, "duplicate": true, "result": "…" }`.
+- Bayar sukses yang datang setelah pesanan sudah `expired`/`cancelled` (bayar terlambat) dikembalikan otomatis lewat refund gateway.
+- Error: `401 INVALID_SIGNATURE`, `400 VALIDATION_ERROR` (bukan JSON atau field salah), `400 AMOUNT_MISMATCH` (nominal beda dengan tagihan).
+
+#### Halaman bayar tiruan dan simulasi (hanya pengembangan)
+
+- `GET /mock-gateway/pay/:invoiceId` (di luar `/api/v1`) menampilkan halaman bayar tiruan dengan pilihan **Bayar sukses**, **Gagal**, **Kedaluwarsa**, dan opsi kirim notifikasi dua kali. Hanya terpasang saat `PAYMENT_GATEWAY=mock` dan bukan production.
+- `/api/v1/dev/sim/*` (jam aplikasi, jalankan job, paksa hasil transfer, reset data, ganti akun) hanya terpasang bila `DEV_SIMULATION` aktif dan bukan production. **`POST /dev/sim/login-as` bisa masuk sebagai akun siapa pun, jadi `DEV_SIMULATION=false` wajib di server publik mana pun (staging/demo).** Rinciannya di `docs/payment-flow.md` §10.
 
 ## 8. Status booking
 
-Setiap aksi di bawah memvalidasi status sekarang, peran, kepemilikan, dan status akun pemanggil, lalu menulis satu baris `booking_status_history` dalam satu transaksi database. Transisi yang tidak ada di tabel lifecycle data model ditolak `409 INVALID_TRANSITION`.
+Status: `pending_payment` → `paid` → `in_progress` → `completed`, dengan status akhir lain `expired`, `cancelled`, dan `refunded`. Setiap aksi memvalidasi status sekarang, peran, kepemilikan, dan status akun pemanggil, lalu menulis perubahan dan baris `booking_status_history` dalam satu transaksi database dengan baris dikunci (`SELECT … FOR UPDATE`), jadi dua aksi bersamaan tidak bisa melompati state machine.
 
-Semua aksi mengembalikan `200` dengan objek booking terbaru (bentuk B3). Error umum untuk semua aksi: `401 UNAUTHENTICATED`, `403 ACCOUNT_SUSPENDED`, `403 FORBIDDEN` (pihak booking dengan peran yang tidak boleh melakukan aksi itu, mis. customer memanggil `accept`, atau admin), `404 NOT_FOUND`, `409 INVALID_TRANSITION`.
+Semua aksi mengembalikan `200` dengan objek booking terbaru (bentuk B3), dan bisa dipanggil dengan `POST` maupun `PUT`. Error umum: `401 UNAUTHENTICATED`, `403 ACCOUNT_SUSPENDED`, `403 FORBIDDEN` (peran yang tidak boleh melakukan aksi itu, termasuk admin), `404 NOT_FOUND`, `409 INVALID_TRANSITION`.
 
-Setiap aksi bisa dipanggil dengan `POST` (kontrak ini) maupun `PUT` (issue #11), mis. `PUT /bookings/:id/accept`. Status dibaca ulang dan dikunci (`SELECT … FOR UPDATE`) di dalam transaksi, jadi dua aksi bersamaan tidak bisa melompati state machine. Alasan `cancel` dari provider wajib minimal 10 karakter (sama dengan `reject`); dari customer opsional.
+| #   | Endpoint                     | Dari → Ke                                                                     | Peran                                                                                                               | Body                | Validasi khusus                                                                                                                                         |
+| --- | ---------------------------- | ----------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| S3  | `POST /bookings/:id/start`   | paid → in_progress                                                            | Provider pemilik                                                                                                    | –                   | Hari ini ≥ `scheduled_date` (WIB), jika belum `400 VALIDATION_ERROR`                                                                                    |
+| S6  | `POST /bookings/:id/finish`  | in_progress (tetap)                                                           | Provider pemilik                                                                                                    | –                   | Mengisi `provider_done_at` dan `confirm_due_at` (+24 jam); tidak menulis riwayat karena status tidak berubah. Sudah ditandai → `409 INVALID_TRANSITION` |
+| S7  | `POST /bookings/:id/confirm` | in_progress → completed                                                       | Customer pemilik                                                                                                    | –                   | Hanya setelah S6. Mengisi `completed_at`, `final_total`, dan mencatat pendapatan penyedia (bagian 8a)                                                   |
+| S5  | `POST /bookings/:id/cancel`  | pending_payment → cancelled; paid/in_progress → refunded (dana kembali penuh) | Customer: dari `pending_payment` atau `paid`. Provider: dari `paid`, atau `in_progress` yang belum ditandai selesai | `{ "reason": "…" }` | `reason` wajib ≥ 10 karakter bila provider; opsional bila customer. Pembatalan `pending_payment` juga mematikan tagihan yang masih terbuka              |
 
-| #   | Endpoint                      | Dari → Ke                      | Peran                                                    | Body                                              | Validasi khusus                                                                                                                                                                                                                                             | Requirement / layar                             |
-| --- | ----------------------------- | ------------------------------ | -------------------------------------------------------- | ------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------- |
-| S1  | `POST /bookings/:id/accept`   | requested → accepted           | Provider pemilik                                         | –                                                 | Rentang jam (jam mulai + `quantity` jam; selain hourly 1 jam) tidak tumpang tindih dengan pesanan lain provider ini yang `accepted`/`in_progress` di tanggal yang sama, jika ada `409 CONFLICT`; pesanan yang pas bersambung (09:00–11:00 lalu 11:00) boleh | FR-PROV-07, US-PROV-05; dasbor pesanan provider |
-| S2  | `POST /bookings/:id/reject`   | requested → rejected           | Provider pemilik                                         | `{ "reason": "Kapasitas penuh di jam tersebut" }` | `reason` wajib, minimal 10 karakter (`02-user-flow.md` 3.2)                                                                                                                                                                                                 | FR-PROV-07, US-PROV-05                          |
-| S3  | `POST /bookings/:id/start`    | accepted → in_progress         | Provider pemilik                                         | –                                                 | Hari ini ≥ `scheduled_date` (WIB)                                                                                                                                                                                                                           | FR-PROV-08                                      |
-| S4  | `POST /bookings/:id/complete` | in_progress → completed        | Provider pemilik                                         | Lihat bawah                                       | Lihat bawah                                                                                                                                                                                                                                                 | FR-PROV-08, FR-PROV-09, US-PROV-06              |
-| S5  | `POST /bookings/:id/cancel`   | requested/accepted → cancelled | Customer pemilik; provider pemilik hanya dari `accepted` | `{ "reason": "…" }`                               | `reason` wajib jika provider                                                                                                                                                                                                                                | FR-CUST-09, FR-PROV-10                          |
+`allowed_actions` di respons booking mengikuti aturan yang sama:
 
-Body S4 `complete` menurut tipe harga:
+| Peminta  | Aksi dan syaratnya                                                                                                                                                             |
+| -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Customer | `pay` (pending_payment, batas bayar belum lewat), `cancel` (pending_payment atau paid), `confirm` (in_progress dan sudah ditandai selesai), `review` (completed, belum diulas) |
+| Provider | `start` (paid dan tanggal jadwal sudah tiba), `finish` (in_progress, belum ditandai), `cancel` (paid, atau in_progress yang belum ditandai)                                    |
+| Admin    | `refund` (completed, lewat AD13)                                                                                                                                               |
 
-| `pricing_type_snapshot` | Body                        | Perhitungan server                                                |
-| ----------------------- | --------------------------- | ----------------------------------------------------------------- |
-| `fixed`                 | `{}`                        | `final_total = estimated_total`                                   |
-| `starting_from`         | `{ "final_total": 110000 }` | Wajib ≥ `unit_price_snapshot`, jika kurang `400 VALIDATION_ERROR` |
-| `hourly`                | `{ "actual_quantity": 3 }`  | Wajib > 0; `final_total = unit_price_snapshot × actual_quantity`  |
+Perubahan status oleh sistem (job otomatis tiap 60 detik, `changed_by_role: "system"` di riwayat):
 
-Pembatalan oleh sistem tidak punya endpoint publik. Ada dua pemicu:
+- **Kedaluwarsa pembayaran:** `pending_payment` yang lewat `payment_due_at` → `expired`, tagihan di gateway ikut dimatikan.
+- **Konfirmasi otomatis:** `in_progress` yang lewat `confirm_due_at` → `completed`, dengan pencatatan pendapatan yang sama seperti S7.
+- **Suspend akun oleh admin (AD5):** pesanan `pending_payment` → `cancelled`; `paid`/`in_progress` → `refunded`; `cancelled_by = admin`.
 
-- Aksi admin `suspend_user`: booking `requested`/`accepted`/`in_progress` milik akun tersebut dibatalkan (QA-02 R-14: booking yang sedang dikerjakan tidak dibiarkan tertahan).
-- **Batas waktu respons (usulan dari review PM di deonaja/difabel-jabar-connect#11):** booking `requested` yang tidak direspons provider dalam 24 jam otomatis menjadi `cancelled` dengan `cancelled_by = system` dan `status_reason` terisi. Ini mengubah keputusan #3 di `data-model.md` (sebelumnya: tetap `requested` tanpa batas waktu), sehingga data model perlu diperbarui setelah deonaja/difabel-jabar-connect#11 diterima. Mekanisme pemicunya (job terjadwal atau pengecekan saat booking dibaca) ditentukan saat implementasi booking.
-- **Implementasi (BE-08):** server menjalankan pengecekan berkala (`AUTO_CANCEL_INTERVAL_MINUTES`, default 5 menit, `0` = mati; juga sekali saat server menyala). Booking `requested` yang `created_at`-nya ≥ 24 jam lalu menjadi `cancelled`, `cancelled_by = system`, `status_reason` = "Batas waktu konfirmasi 24 jam terlampaui (dibatalkan otomatis oleh sistem)", dan satu baris riwayat dengan `changed_by` NULL (`changed_by_role: "system"` di B3), semuanya dalam satu transaksi dengan baris dikunci `FOR UPDATE`.
+Job pembatalan otomatis 24 jam untuk pesanan `requested` (v0.1, `AUTO_CANCEL_INTERVAL_MINUTES`) sudah dihapus karena status `requested` tidak ada lagi.
+
+### 8a. Pendapatan dan pencairan penyedia
+
+Semua endpoint di bagian ini khusus provider yang aktif (`requireAuth` + `requireRole('provider')` + `requireActiveUser`). Provider tanpa profil → `404 NOT_FOUND`.
+
+Aturan uang (bilangan bulat rupiah):
+
+- Saat pesanan `completed`, pendapatan penyedia dicatat dua baris: `earning` (+total) dan `commission` (−10%). Keduanya **tertahan 3 hari** (72 jam) sejak selesai.
+- Saldo dihitung dari catatan yang hanya bisa ditambah (ledger), tidak disimpan sebagai angka tunggal: **Tertahan**, **Siap dicairkan** (boleh minus setelah refund admin), **Sedang diproses**, **Sudah dicairkan**.
+- Pencairan minimal Rp50.000 dengan biaya Rp2.500 per pencairan. Pencairan otomatis berjalan tiap **Senin 08.00 WIB** untuk penyedia yang memenuhi syarat.
+- Refund admin setelah selesai (AD13) menambah baris `refund_clawback` sebesar pendapatan bersih pesanan itu.
+
+**E1 `GET /provider/earnings/summary`**
+
+```json
+{
+  "data": {
+    "held": 108000,
+    "available": 135000,
+    "processing": 0,
+    "paid_out": 90000,
+    "minimum": 50000,
+    "fee": 2500,
+    "next_scheduled_payout_at": "2026-12-14T01:00:00.000Z",
+    "can_withdraw": true,
+    "reason": null,
+    "reason_message": null,
+    "reason_detail": null,
+    "last_failed_payout": null
+  }
+}
+```
+
+Bila tidak bisa mencairkan, `can_withdraw: false`, `reason` berisi kode (tabel di E4), `reason_message` kalimat siap tampil, dan `reason_detail` objek lengkapnya. `last_failed_payout` (`{ id, amount, failure_reason, completed_at }`) diisi bila ada pencairan gagal dalam 7 hari terakhir, untuk banner di dasbor.
+
+**E2 `GET /provider/earnings/transactions`**: query `type` (`earning`, `commission`, `payout`, `payout_reversal`, `refund_clawback`), `status` (`held`/`available`), `page`, `limit` (default 20, maks 50). Terbaru dulu. Item: `{ id, type, amount (bertanda), available_at, status, note, created_at, booking_id, booking_code, service_title, payout_id }`.
+
+**E3 `GET /provider/earnings/bookings/:bookingId`**: rincian pendapatan satu pesanan milik provider: `{ booking_id, booking_code, service_title, price_total, commission, net, available_at, status, clawback }`. Pesanan yang belum selesai atau milik orang lain → `404 NOT_FOUND`.
+
+**E4 `POST /provider/payouts`**: header wajib `Idempotency-Key` (8–80 karakter huruf, angka, `-`, `_`); body opsional `{ "amount": 100000 }`, default seluruh saldo Siap dicairkan. Kunci yang sama mengembalikan pencairan yang sudah ada (`200`) tanpa membuat baru; pencairan baru → `201`. Dua permintaan bersamaan dikunci per penyedia, jadi saldo tidak bisa dicairkan dua kali.
+
+Bentuk pencairan (juga item `GET /provider/payouts`, berpaginasi `page`, `limit` default 20):
+
+```json
+{
+  "id": "…",
+  "status": "processing",
+  "amount": 135000,
+  "fee": 2500,
+  "net_amount": 132500,
+  "bank": { "bank_code": "BCA", "bank_name": "BCA", "masked": "****1234" },
+  "failure_reason": null,
+  "requested_at": "…",
+  "completed_at": null,
+  "source": "manual"
+}
+```
+
+`status`: `requested` → `processing` → `succeeded` atau `failed` (diperbarui lewat notifikasi `transfer.*` di PG1). Pencairan gagal mengembalikan dananya ke Siap dicairkan. `source`: `manual` (E4) atau `scheduled` (Senin 08.00 WIB).
+
+Penolakan `422 PAYOUT_REJECTED`, `details: [{ reason, … }]`, alasan pertama yang berlaku:
+
+| `reason`                | Data tambahan | Pesan                                                                  |
+| ----------------------- | ------------- | ---------------------------------------------------------------------- |
+| `NO_BANK_ACCOUNT`       | –             | "Tambahkan rekening bank terlebih dahulu."                             |
+| `BANK_ACCOUNT_COOLDOWN` | `usable_from` | "Rekening baru bisa dipakai mulai Minggu, 13 Desember 2026 10.00 WIB." |
+| `NEGATIVE_BALANCE`      | `amount`      | "Ada potongan Rp27.000 dari pendapatan berikutnya."                    |
+| `BELOW_MINIMUM`         | `minimum`     | "Minimal pencairan Rp50.000."                                          |
+| `EXCEEDS_AVAILABLE`     | `available`   | "Jumlah melebihi pendapatan yang siap dicairkan."                      |
+
+Error lain: `400 VALIDATION_ERROR` (header `Idempotency-Key` tidak ada/salah format, `amount` bukan bilangan bulat positif).
+
+**E5 `GET /provider/bank-account`** → `{ "active": Rekening | null, "pending": Rekening | null }`, dengan Rekening = `{ id, bank_code, bank_name, masked, holder_name, usable_from, usable_now, status }`. Nomor rekening lengkap tidak pernah dikirim (hanya `masked`, mis. `****1234`); di database disimpan terenkripsi.
+
+**E5 `POST /provider/bank-account`** body `{ "bank_code": "BCA", "account_number": "1234567890", "holder_name": "Asep Kurniawan" }`. `bank_code`: `BCA`, `BNI`, `BRI`, `MANDIRI`, `BSI`, `CIMB`, `PERMATA`, `BJB`; nomor 6–20 digit; nama 3–100 karakter. Membuat rekening `pending_otp` (pengajuan lama yang belum diverifikasi dibatalkan) dan mengirim OTP 6 digit ke email penyedia, berlaku 10 menit. Sukses `202`: `{ "pending": Rekening, "otp_expires_at": "…" }`.
+
+**E6 `POST /provider/bank-account/verify-otp`** body `{ "code": "123456" }`. Maksimal 5 percobaan. Benar → rekening `active` (yang lama menjadi `replaced`) dan baru bisa dipakai mencairkan **24 jam** kemudian (`usable_from`). Sukses `200`: bentuk sama dengan `GET /provider/bank-account`. Error: `400 OTP_INVALID` ("Kode OTP salah. Sisa 3 percobaan."), `404 NOT_FOUND` (tidak ada rekening yang menunggu verifikasi), `410 OTP_EXPIRED`, `429 OTP_LOCKED`.
 
 ---
 
@@ -1257,13 +1414,15 @@ Semua endpoint di bagian ini khusus admin (`requireAuth` + `requireRole('admin')
 | AD2  | `POST /admin/providers`           | `create_provider`                   | Admin membuat akun mitra (API-04), profil `pending`  |
 | AD3  | `PUT /admin/providers/:id/verify` | `verify_provider`/`reject_provider` | Verifikasi atau tolak mitra                          |
 | AD4  | `PUT /admin/reviews/:id/moderate` | `hide_review`/`unhide_review`       | Sembunyikan/tampilkan ulasan, rating dihitung ulang  |
-| AD5  | `PUT /admin/users/:id/suspend`    | `suspend_user`                      | Tangguhkan akun, booking aktif dibatalkan berantai   |
+| AD5  | `PUT /admin/users/:id/suspend`    | `suspend_user`                      | Tangguhkan akun, booking aktif dibatalkan/direfund   |
 | AD6  | `PUT /admin/users/:id/activate`   | `activate_user`                     | Aktifkan kembali akun                                |
 | AD7  | `GET /admin/providers`            | –                                   | Daftar mitra untuk tabel verifikasi                  |
 | AD8  | `GET /admin/reviews`              | –                                   | Daftar ulasan untuk moderasi                         |
 | AD9  | `GET /admin/users`                | –                                   | Daftar akun untuk penangguhan                        |
 | AD10 | `GET /admin/bookings`             | –                                   | Monitoring semua pesanan lintas akun (hanya baca)    |
 | AD11 | `GET /admin/audit`                | –                                   | Jejak audit `admin_actions` (hanya baca)             |
+| AD12 | `GET /admin/providers/:id/nik`    | `view_provider_nik`                 | Lihat NIK mitra saat verifikasi (lihat P12)          |
+| AD13 | `POST /admin/bookings/:id/refund` | `refund_booking`                    | Refund sengketa pesanan selesai                      |
 
 **AD1** sukses `200`:
 
@@ -1273,13 +1432,14 @@ Semua endpoint di bagian ini khusus admin (`requireAuth` + `requireRole('admin')
     "users": { "total": 11, "customers": 4, "providers": 6, "admins": 1, "suspended": 0 },
     "providers": { "pending": 1, "verified": 4, "rejected": 1 },
     "bookings": {
-      "total": 7,
-      "requested": 1,
-      "accepted": 1,
+      "total": 9,
+      "pending_payment": 1,
+      "paid": 1,
       "in_progress": 1,
-      "completed": 2,
-      "rejected": 1,
-      "cancelled": 1
+      "completed": 3,
+      "expired": 1,
+      "cancelled": 1,
+      "refunded": 1
     },
     "reviews": { "total": 2, "hidden": 1, "average_rating": 5.0 }
   }
@@ -1292,7 +1452,7 @@ Semua endpoint di bagian ini khusus admin (`requireAuth` + `requireRole('admin')
 
 **AD4** request: `{ "is_hidden": true, "reason": "…" }` (alasan wajib minimal 10 karakter saat menyembunyikan) atau `{ "is_hidden": false }`. `rating_avg`/`rating_count` provider dihitung ulang tanpa ulasan tersembunyi, dalam transaksi yang sama. Baris provider dikunci (`FOR UPDATE`) di awal transaksi, sama seperti R1, supaya tidak deadlock dengan ulasan baru untuk provider yang sama. Status yang sama dengan sekarang → `409 CONFLICT`.
 
-**AD5** request: `{ "reason": "…" }` (wajib minimal 10 karakter). Booking `requested`/`accepted`/`in_progress` milik akun itu (sebagai customer maupun provider) dibatalkan dengan `cancelled_by = admin` (pembatalan dipicu aksi admin, jadi dicatat sebagai admin, bukan `system`; RBAC-09), `status_reason`, dan riwayat status. Sukses `200`: `{ "user": { …, "status": "suspended" }, "cancelled_bookings": 2 }`. Admin tidak bisa menangguhkan akunnya sendiri atau admin lain (`403`); akun yang sudah ditangguhkan → `409`.
+**AD5** request: `{ "reason": "…" }` (wajib minimal 10 karakter). Booking aktif milik akun itu (sebagai customer maupun provider) dihentikan dengan `cancelled_by = admin`: `pending_payment` → `cancelled`, `paid`/`in_progress` → `refunded` (dana pelanggan dikembalikan penuh) (pembatalan dipicu aksi admin, jadi dicatat sebagai admin, bukan `system`; RBAC-09), `status_reason`, dan riwayat status. Sukses `200`: `{ "user": { …, "status": "suspended" }, "cancelled_bookings": 2 }`. Admin tidak bisa menangguhkan akunnya sendiri atau admin lain (`403`); akun yang sudah ditangguhkan → `409`.
 
 **AD6** body opsional `{ "reason": "…" }`; mengaktifkan kembali akun (booking yang sudah dibatalkan tidak dipulihkan).
 
@@ -1301,8 +1461,9 @@ Semua endpoint di bagian ini khusus admin (`requireAuth` + `requireRole('admin')
 - **AD7** `GET /admin/providers?status=pending&q=…`: `status` (`pending`/`verified`/`rejected`, opsional), `q` (nama tampilan, email, atau nomor alumni). Urutan: paling lama mendaftar dulu (antrean verifikasi). Item: `{ "id", "display_name", "alumni_reg_no", "city", "district", "address_detail", "has_location", "has_photo", "has_portfolio", "has_service", "has_schedule", "has_nik", "nik_submitted_at", "verification_status", "verified_at", "rating_avg", "rating_count", "created_at", "user": { "id", "name", "email", "phone", "status" } }`. Nomor alumni, alamat, status kelengkapan profil/NIK, dan kontak dikirim karena admin perlu meninjaunya saat verifikasi (FR-ADM-02); `has_location` menandai mitra yang sudah bisa diverifikasi (AD3). Koordinat mentah (`lat`, `lng`) dan nilai NIK tidak dikirim di daftar ini.
 - **AD8** `GET /admin/reviews?hidden=true&provider_id=…`: `hidden` (`true`/`false`, opsional; tanpa filter ulasan tersembunyi ikut tampil), `provider_id` (UUID). Urutan: terbaru dulu. Item: `{ "id", "booking_id", "booking_code", "rating", "comment", "is_hidden", "hidden_reason", "created_at", "provider": { "id", "display_name" }, "customer": { "id", "name" } }`.
 - **AD9** `GET /admin/users?role=provider&status=active&q=…`: `role`, `status` (`active`/`suspended`), `q` (nama atau email). Urutan: terbaru dulu. Item: `{ "id", "role", "name", "email", "phone", "status", "created_at" }`.
-- **AD10** `GET /admin/bookings?status=requested,accepted&q=…&date_from=2026-11-01&date_to=2026-11-30`: `status` (satu atau beberapa status booking, dipisah koma), `q` (kode pesanan, nama customer, nama provider, atau judul layanan), `date_from`/`date_to` (`YYYY-MM-DD`, rentang `scheduled_date`, inklusif; `date_from` tidak boleh setelah `date_to`). Urutan: jadwal terbaru dulu. Item: `{ "id", "code", "status", "scheduled_date", "start_time", "service_mode", "location_area", "pricing_type_snapshot", "estimated_total", "final_total", "cancelled_by", "status_reason", "created_at", "updated_at", "service": { "id", "title" }, "category": { "id", "name" }, "provider": { "id", "display_name", "city" }, "customer": { "id", "name" } }`. Alamat lengkap, koordinat, dan nomor telepon tidak dikirim; admin membuka detail lewat B3.
-- **AD11** `GET /admin/audit?action=suspend_user&target_type=user&target_id=…&admin_id=…`: semua filter opsional; `action` salah satu nilai enum `admin_actions.action`, `target_type` (`user`/`provider_profile`/`review`/`category`). Urutan: terbaru dulu. Item: `{ "id", "action", "target_type", "target_id", "note", "created_at", "admin": { "id", "name" } }`.
+- **AD10** `GET /admin/bookings?status=paid,in_progress&q=…&date_from=2026-11-01&date_to=2026-11-30`: `status` (satu atau beberapa dari `pending_payment`, `paid`, `in_progress`, `completed`, `expired`, `cancelled`, `refunded`, dipisah koma), `q` (kode pesanan, nama customer, nama provider, atau judul layanan), `date_from`/`date_to` (`YYYY-MM-DD`, rentang `scheduled_date`, inklusif; `date_from` tidak boleh setelah `date_to`). Urutan: jadwal terbaru dulu. Item: `{ "id", "code", "status", "scheduled_date", "start_time", "service_mode", "location_area", "pricing_type_snapshot", "estimated_total", "final_total", "price": { "total", "commission", "net" }, "payment": { "due_at", "paid_at", "refunded_at" }, "provider_done_at", "completed_at", "cancelled_by", "status_reason", "created_at", "updated_at", "service": { "id", "title" }, "category": { "id", "name" }, "provider": { "id", "display_name", "city" }, "customer": { "id", "name" } }`. Alamat lengkap, koordinat, dan nomor telepon tidak dikirim; admin membuka detail lewat B3.
+- **AD11** `GET /admin/audit?action=suspend_user&target_type=user&target_id=…&admin_id=…`: semua filter opsional; `action` salah satu nilai enum `admin_actions.action`, `target_type` (`user`/`provider_profile`/`review`/`category`/`booking`). Urutan: terbaru dulu. Item: `{ "id", "action", "target_type", "target_id", "target_code", "note", "created_at", "admin": { "id", "name" } }`. `target_code` berisi kode pesanan (mis. `DJC-48GKDX22`) bila `target_type = booking`, selain itu `null`.
+- **AD13** `POST /admin/bookings/:id/refund` body `{ "reason": "…" }` (10–500 karakter). Hanya pesanan `completed` → `refunded`: dana pelanggan dikembalikan penuh lewat gateway, dan pendapatan bersih penyedia ditarik lewat baris `refund_clawback` (saldo Siap dicairkan bisa menjadi minus bila dana sudah dicairkan; pencairan berikutnya ditolak `NEGATIVE_BALANCE` sampai tertutup pendapatan baru). Sukses `200`: `{ "id", "code", "status": "refunded", "refunded_at", "clawback" }`. Error: `409 INVALID_TRANSITION` ("Hanya pesanan selesai yang bisa direfund admin."), `409 PAYMENT_NOT_FOUND`, `502 GATEWAY_ERROR`.
 
 Error umum: `400 VALIDATION_ERROR`, `401 UNAUTHENTICATED`, `403 FORBIDDEN`, `403 ACCOUNT_SUSPENDED`, `404 NOT_FOUND` (id tidak ada atau bukan UUID), `409 CONFLICT`.
 
@@ -1323,9 +1484,9 @@ Aturan:
 
 - Booking tidak ada atau id bukan UUID `404 NOT_FOUND`. Ada tapi pemanggil bukan partisipan `403 FORBIDDEN` (sesuai issue #32). Ini beda dengan B3, yang menjawab 404.
 - Admin hanya membaca. CH2/CH3 oleh admin `403`. Akun `suspended` boleh membaca, tapi CH2/CH3 ditolak `403 ACCOUNT_SUSPENDED`.
-- CH2 hanya saat status `requested`, `accepted`, atau `in_progress` (di issue tertulis `pending`/`confirmed`). Status lain `400 CHAT_READ_ONLY`.
+- CH2 hanya saat status `paid` atau `in_progress` (percakapan dibuka setelah pesanan dibayar). Status lain `400 CHAT_READ_ONLY`.
 - `message_text` 1–1000 karakter setelah dibersihkan: tag HTML/`<script>` dan karakter kontrol dibuang, lalu di-trim.
-- `provider_disability_type` (CH1) dan `counterpart.disability_type` (inbox) untuk customer hanya terisi setelah booking diterima (`accepted`, `in_progress`, `completed`); sebelumnya `null` (QA-02 R-12, data pribadi spesifik UU PDP). Provider dan admin selalu menerimanya.
+- `provider_disability_type` (CH1) dan `counterpart.disability_type` (inbox) untuk customer hanya terisi setelah booking dibayar (`paid`, `in_progress`, `completed`); sebelumnya `null` (QA-02 R-12, data pribadi spesifik UU PDP). Provider dan admin selalu menerimanya.
 
 CH1 query: `limit` (1–100, default 50), `before_id` (id pesan, ambil pesan yang lebih lama). Respons:
 
@@ -1353,7 +1514,7 @@ CH1 query: `limit` (1–100, default 50), `before_id` (id pesan, ambil pesan yan
 
 CH3 respons: `{ "data": { "booking_id", "reader_id", "reader_role", "read_at", "count" } }`.
 
-CH4 query `page`, `limit` (maks 50). Isinya booking milik pemanggil yang masih berjalan atau sudah punya pesan, diurutkan dari aktivitas terakhir. Tiap item berisi `booking { id, code, status, service_title }`, `counterpart` (provider: `name`, `photo_url`, `photo_alt`, `disability_type`; customer: `name`, disingkat "Budi S." sebelum pesanan pernah diterima), `last_message`, `unread_count`, dan `can_send`.
+CH4 query `page`, `limit` (maks 50). Isinya booking milik pemanggil yang masih berjalan atau sudah punya pesan, diurutkan dari aktivitas terakhir. Tiap item berisi `booking { id, code, status, service_title }`, `counterpart` (provider: `name`, `photo_url`, `photo_alt`, `disability_type`; customer: `name`, disingkat "Budi S." sebelum pesanan pernah dibayar), `last_message`, `unread_count`, dan `can_send`.
 
 Socket.io (path `/socket.io`, port API). Handshake membaca cookie `djc_token`, `auth.token`, atau header `Authorization: Bearer`. Tanpa token valid, koneksi ditolak (`connect_error`, `data.code = UNAUTHENTICATED`). Token juga dicek ulang di setiap event: jika sudah dicabut setelah tersambung (logout, ganti atau reset kata sandi), event dibalas `{ ok: false, error: { code: "UNAUTHENTICATED" } }` lalu koneksi diputus.
 
@@ -1371,14 +1532,16 @@ Setiap koneksi juga masuk room `user:<id>` dan menerima `inbox_updated { booking
 
 ## 10. Hubungan Flow → Layar → Endpoint
 
-| Flow     | Layar                                                                           | Endpoint          |
-| -------- | ------------------------------------------------------------------------------- | ----------------- |
-| Akun     | `/register`, `/login`, header/navbar                                            | A1, A2, A3, A4    |
-| Search   | Homepage, `/services`                                                           | C1, P1            |
-| Location | Peta sebaran                                                                    | C1, P2            |
-| Provider | `/provider/:id`                                                                 | P3, P4            |
-| Booking  | Form booking, riwayat pesanan customer, dasbor pesanan provider, detail pesanan | B1, B2, B3, S1–S5 |
-| Review   | Detail pesanan customer, `/provider/:id`                                        | R1, P4            |
+| Flow       | Layar                                                                           | Endpoint              |
+| ---------- | ------------------------------------------------------------------------------- | --------------------- |
+| Akun       | `/register`, `/login`, header/navbar                                            | A1, A2, A3, A4        |
+| Search     | Homepage, `/services`                                                           | C1, P1                |
+| Location   | Peta sebaran                                                                    | C1, P2                |
+| Provider   | `/provider/:id`                                                                 | P3, P4                |
+| Booking    | Form booking, riwayat pesanan customer, dasbor pesanan provider, detail pesanan | B1–B3, P13, S3, S5–S7 |
+| Bayar      | Halaman menunggu pembayaran, halaman bayar gateway                              | B4, PG1, B3 (polling) |
+| Pendapatan | Dasbor penyedia: Pendapatan, Rekening, Riwayat pencairan                        | E1–E6                 |
+| Review     | Detail pesanan customer, `/provider/:id`                                        | R1, P4                |
 
 ---
 
@@ -1390,7 +1553,7 @@ Setiap koneksi juga masuk room `user:<id>` dan menerima `inbox_updated { booking
 | Jadwal, layanan, portofolio provider | Sudah ada di P6 (jadwal), P8 (portofolio), dan P9 (layanan)                                                          | FR-PROV-04–06, SP1-08 |
 | Admin verifikasi dan moderasi        | Sudah ada di bagian 9a (AD1, AD3–AD6)                                                                                | FR-ADM-01–06          |
 | Email reset/verifikasi               | Reset sudah ada (A5–A6, SMTP atau tautan di terminal); penyedia email final dan verifikasi email menunggu STK-OPN-03 | –                     |
-| Payment sandbox                      | Stretch goal                                                                                                         | STR-01                |
+| Payment gateway                      | Alur sudah ada dengan gateway tiruan (bagian 7a, 8a); integrasi gateway asli (sandbox penyedia pembayaran) belum     | STR-01                |
 
 ---
 
@@ -1399,10 +1562,12 @@ Setiap koneksi juga masuk room `user:<id>` dan menerima `inbox_updated { booking
 | ID     | Pertanyaan                                     | Usulan draft                                                                                                                         | Reviewer      | Status       |
 | ------ | ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ | ------------- | ------------ |
 | API-01 | Mekanisme token (STK-04)                       | JWT sudah disepakati tim (review PM di deonaja/difabel-jabar-connect#11). Usulan penyimpanan: cookie HttpOnly, Bearer tetap diterima | Full-stack    | `Proposed`   |
-| API-08 | Auto-cancel booking `requested` setelah 24 jam | Ikut review PM di deonaja/difabel-jabar-connect#11; keputusan #3 data model diperbarui                                               | PM + SE       | `Proposed`   |
+| API-08 | Auto-cancel booking `requested` setelah 24 jam | Digantikan alur bayar di muka: tidak ada status `requested`; pesanan tak dibayar kedaluwarsa 30 menit (bagian 8)                     | PM + SE       | `Digantikan` |
 | API-02 | Cookie lintas domain Vercel ↔ Railway          | `SameSite=None; Secure` atau rewrite Vercel; diputuskan di SP1-10                                                                    | Full-stack    | `Proposed`   |
 | API-03 | Login akun suspended                           | Boleh login, baca saja (ikut data model dan SP1-05; bertentangan dengan system flow 2.1 dan US-ADM-04)                               | SE            | `Proposed`   |
 | API-04 | Pendaftaran provider                           | Akun mitra dibuat admin (keputusan tim, 26 Okt 2026); endpoint admin menyusul. `POST /auth/register` hanya untuk customer            | SE + Product  | `Diputuskan` |
 | API-05 | Pencarian per provider atau per layanan        | Per layanan: `GET /services` (L1) dibuat di BE-05 sesuai issue #10; `GET /providers` (P1)                                            | SE + Frontend | `Proposed`   |
 | API-06 | Bentuk endpoint transisi status                | Satu endpoint per aksi (`/accept`, `/reject`, …)                                                                                     | Full-stack    | `Proposed`   |
 | API-07 | Data milik orang lain                          | `404`, bukan `403`                                                                                                                   | SE            | `Proposed`   |
+| API-09 | Alur pembayaran                                | Bayar di muka lewat gateway, tanpa terima/tolak penyedia; COD/transfer/QRIS langsung dihapus; estimasi = total final (10 Des 2026)   | PM + SE       | `Diputuskan` |
+| API-10 | Pencairan dana penyedia                        | Komisi 10%, tahan 3 hari, minimal Rp50.000, biaya Rp2.500, otomatis Senin 08.00 WIB; rekening diverifikasi OTP + jeda 24 jam         | PM + SE       | `Diputuskan` |

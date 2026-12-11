@@ -38,7 +38,9 @@ Contoh: total 150.000 → komisi 15.000 → pendapatan bersih 135.000. Pencairan
   (`load()`), dan diubah hanya lewat simulasi dev. Di production offset selalu 0 dan `advance` melempar error.
 - **Semua** keputusan waktu baru (batas bayar, batas konfirmasi, tanggal bisa dicairkan, job, cooldown rekening, kedaluwarsa
   OTP) memakai `clock.now()` yang dikirim sebagai parameter ke SQL, **bukan** `CURRENT_TIMESTAMP`/`NOW()` di SQL.
-  Kolom `created_at`/`updated_at` tetap memakai default database.
+  Waktu catatan transaksi juga memakai `clock.now()`: `bookings.created_at`, riwayat status, ulasan, `ledger_entries`,
+  `payments`, pencairan, dan pesan chat. Yang masih memakai default database: `updated_at`, `admin_actions`, dan
+  `users.created_at` (beda hanya terlihat di development saat jam aplikasi dimajukan).
 - `createApp({ now })` yang sudah ada tetap dipakai test. Di runtime, `now = clock.now`.
 
 ## 3. Status pesanan
@@ -176,7 +178,7 @@ usable_from, usable_now}, pending: {...} | null }`. Bank yang diterima: `BCA`, `
 ## 8. Endpoint
 
 Booking (`/api/v1/bookings`), respons memakai bentuk booking yang ada ditambah:
-`price: { total, commission?, net? }` (commission & net hanya untuk penyedia), `payment: { due_at, paid_at, refunded_at,
+`price: { total, commission?, net? }` (commission & net hanya untuk penyedia dan admin), `payment: { due_at, paid_at, refunded_at,
 pay_url? }` (`pay_url` hanya untuk pelanggan saat `pending_payment` dan ada tagihan pending), `provider_done_at`,
 `confirm_due_at`, `completed_at`, `allowed_actions: string[]`.
 
