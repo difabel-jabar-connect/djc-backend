@@ -127,7 +127,7 @@ memetakan status baru ke lama (`pending_payment`/`expired` → `cancelled`, `pai
 - Bentuk notifikasi: `{ "event_id": "evt_<uuid>", "type": "invoice.paid" | "invoice.failed" | "invoice.expired" |
 "transfer.succeeded" | "transfer.failed", "invoice_id"?: string, "transfer_id"?: string, "amount": number,
 "occurred_at": ISO string, "failure_reason"?: string }`.
-- Halaman bayar palsu (hanya saat `PAYMENT_GATEWAY=mock` dan bukan production), di luar `/api/v1`:
+- Halaman bayar palsu (hanya saat `PAYMENT_GATEWAY=mock` dan bukan production, atau production dengan `ALLOW_MOCK_PAYMENT=true` untuk demo), di luar `/api/v1`:
   `GET /mock-gateway/pay/:invoiceId` → HTML sederhana berbahasa Indonesia (nominal Rupiah, kode referensi, tombol
   **Bayar sukses**, **Gagal**, **Kedaluwarsa**, centang **Kirim notifikasi dua kali**). Form `POST /mock-gateway/pay/:invoiceId`
   (`outcome`, `duplicate`) → ubah status tagihan, kirim notifikasi (dua kali dengan `event_id` sama bila dicentang),

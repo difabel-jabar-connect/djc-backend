@@ -106,6 +106,9 @@ env.payments = {
   jobsIntervalSeconds: toInt(process.env.JOBS_INTERVAL_SECONDS, 60),
 };
 env.payments.mockEnabled = env.payments.gateway === 'mock';
+// Mode demo: izinkan mock gateway dan halaman bayar palsu di production (src/config/paymentMode.js).
+env.payments.allowMockInProduction =
+  String(process.env.ALLOW_MOCK_PAYMENT ?? '').toLowerCase() === 'true';
 env.devSimulation =
   !env.isProduction && String(process.env.DEV_SIMULATION ?? 'true').toLowerCase() !== 'false';
 

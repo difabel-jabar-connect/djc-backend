@@ -33,6 +33,7 @@ const { createBankAccountService } = require('./services/bankAccounts');
 const { createRateLimitStore } = require('./services/rateLimitStore');
 const { createTokenBlacklist } = require('./services/tokenBlacklist');
 const { createGateway } = require('./payments/gateway');
+const { paymentConfigError, isMockPageEnabled } = require('./config/paymentMode');
 const { createMockGatewayPageRouter } = require('./routes/mockGatewayPage');
 const { ApiError } = require('./utils/response');
 const createApiRouter = require('./routes');
@@ -79,9 +80,8 @@ function createApp({
   resetLimit,
   apiLimit = env.isTest ? 0 : 300,
 } = {}) {
-  if (env.isProduction && env.payments.mockEnabled) {
-    throw new Error('PAYMENT_GATEWAY=mock tidak boleh dipakai di production.');
-  }
+  const paymentError = paymentConfigError(env);
+  if (paymentError) throw new Error(paymentError);
 
   const app = express();
 
@@ -112,7 +112,7 @@ function createApp({
   app.use((req, res, next) => (uploadPaths.test(req.path) ? next() : jsonBody(req, res, next)));
   app.use(cookieParser());
 
-  if (env.payments.mockEnabled && !env.isProduction) {
+  if (isMockPageEnabled(env)) {
     app.use('/mock-gateway', createMockGatewayPageRouter({ gateway }));
   }
 

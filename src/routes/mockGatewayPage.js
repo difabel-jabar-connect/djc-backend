@@ -108,7 +108,7 @@ function renderPage({ title, body }) {
 </html>`;
 }
 
-/** Halaman bayar simulasi di luar /api/v1 (hanya untuk mock gateway non-production). */
+/** Halaman bayar simulasi di luar /api/v1 (mock gateway; di production hanya bila ALLOW_MOCK_PAYMENT=true). */
 function createMockGatewayPageRouter({ gateway, frontendUrl = env.app.frontendUrl }) {
   const router = express.Router();
   const formAction = frontendUrl ? `'self' ${frontendUrl}` : "'self'";
