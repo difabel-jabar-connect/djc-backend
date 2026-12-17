@@ -1,0 +1,125 @@
+# Stack production untuk satu VPS kecil (1 vCPU / 1 GB RAM): MySQL 8.4 + Redis + API + Caddy (HTTPS otomatis).
+# Langkah lengkap ada di deploy/vps/README.md. Jalankan dari folder ini:
+#
+#   docker compose up -d --build                         -> build image, migrasi, lalu jalankan semua
+#   docker compose run --rm -e SEED_SET=demo -e SEED_FORCE=1 migrate npx knex seed:run
+#                                                         -> isi data demo (HAPUS semua data, sekali saja)
+#   docker compose logs -f api                           -> lihat log API
+#
+# Hanya Caddy yang membuka port ke internet (80/443). MySQL dan Redis hanya di jaringan internal Docker.
+name: djc-prod
+
+x-api-image: &api-image
+  image: djc-backend:prod
+  build:
+    context: ../..
+    target: prod
+
+services:
+  mysql:
+    image: mysql:8.4
+    # Setelan hemat memori untuk VPS 1 GB, lewat argumen (file .cnf yang di-mount diabaikan MySQL
+    # bila host membuatnya world-writable).
+    command:
+      - mysqld
+      - --performance-schema=OFF
+      - --innodb-buffer-pool-size=128M
+      - --innodb-log-buffer-size=8M
+      - --max-connections=40
+      - --table-open-cache=400
+      - --tmp-table-size=16M
+      - --max-heap-table-size=16M
+      - --skip-name-resolve
+    environment:
+      MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:?isi DB_ROOT_PASSWORD di deploy/vps/.env}
+      MYSQL_DATABASE: ${DB_NAME:-difabel_jabar_connect}
+      MYSQL_USER: ${DB_USER:-djc}
+      MYSQL_PASSWORD: ${DB_PASSWORD:?isi DB_PASSWORD di deploy/vps/.env}
+    volumes:
+      - mysql-data:/var/lib/mysql
+    healthcheck:
+      test: ['CMD-SHELL', 'mysqladmin ping -h 127.0.0.1 -uroot -p"$$MYSQL_ROOT_PASSWORD"']
+      interval: 10s
+      timeout: 5s
+      retries: 30
+    restart: unless-stopped
+
+  redis:
+    image: redis:7.4-alpine
+    # noeviction: denylist JWT tidak boleh terbuang diam-diam saat memori penuh.
+    command:
+      [
+        'redis-server',
+        '--appendonly',
+        'yes',
+        '--maxmemory',
+        '64mb',
+        '--maxmemory-policy',
+        'noeviction',
+      ]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  migrate:
+    <<: *api-image
+    env_file: .env
+    environment:
+      DB_HOST: mysql
+      DB_PORT: 3306
+    command: ['npx', 'knex', 'migrate:latest']
+    depends_on:
+      mysql:
+        condition: service_healthy
+    restart: 'no'
+
+  api:
+    <<: *api-image
+    env_file: .env
+    environment:
+      NODE_ENV: production
+      PORT: 5000
+      DB_HOST: mysql
+      DB_PORT: 3306
+      REDIS_URL: redis://redis:6379
+      NODE_OPTIONS: --max-old-space-size=256
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ['CMD-SHELL', 'wget -qO- http://127.0.0.1:5000/api/v1/health >/dev/null || exit 1']
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    restart: unless-stopped
+
+  caddy:
+    image: caddy:2-alpine
+    environment:
+      API_DOMAIN: ${API_DOMAIN:?isi API_DOMAIN di deploy/vps/.env}
+    ports:
+      - '80:80'
+      - '443:443'
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      - api
+    restart: unless-stopped
+
+volumes:
+  mysql-data:
+  redis-data:
+  caddy-data:
+  caddy-config:

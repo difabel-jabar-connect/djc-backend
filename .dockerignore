@@ -13,3 +13,4 @@ tests
 *.md
 Dockerfile
 docker-compose.yml
+deploy

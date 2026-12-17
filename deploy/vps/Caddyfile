@@ -1,0 +1,13 @@
+{
+	servers {
+		# Request dari frontend datang lewat rewrite Vercel, jadi X-Forwarded-For dari Vercel dipertahankan
+		# (bukan ditimpa) supaya API melihat IP klien asli (TRUST_PROXY=2). Konsekuensinya, klien yang
+		# memanggil domain ini langsung bisa memalsukan header itu; cukup untuk demo, tidak untuk produksi asli.
+		trusted_proxies static 0.0.0.0/0 ::/0
+	}
+}
+
+{$API_DOMAIN} {
+	encode gzip
+	reverse_proxy api:5000
+}
