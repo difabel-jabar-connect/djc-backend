@@ -96,6 +96,8 @@ MySQL di mode 2 adalah database baru yang terpisah dari MySQL lokal. `migrate` b
 
 `Dockerfile` menggunakan multi-stage build (`node:22-alpine`): target `dev` untuk development lokal (`docker compose`) dan target `prod` (default, tanpa devDependencies) untuk deployment produksi.
 
+Deploy demo ke satu VPS (Docker Compose + Caddy, frontend di Vercel): lihat [`deploy/vps/README.md`](deploy/vps/README.md).
+
 ## Auth
 
 | Endpoint                            | Fungsi                                                             |

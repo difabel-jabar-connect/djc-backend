@@ -89,8 +89,8 @@ function createApp({
   app.locals.jobs = jobs;
   app.locals.clock = clock;
   app.disable('x-powered-by');
-  // Di Railway, API berada di belakang satu proxy; dibutuhkan agar IP klien (rate limit) benar.
-  app.set('trust proxy', env.isProduction ? 1 : false);
+  // Di production API berada di belakang proxy (TRUST_PROXY hop); dibutuhkan agar IP klien (rate limit) benar.
+  app.set('trust proxy', env.isProduction ? env.trustProxy : false);
   // Header keamanan eksplisit (OWASP A05): cegah clickjacking, kebocoran Referer, & CORP lintas-situs.
   app.use(
     helmet({

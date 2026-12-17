@@ -18,6 +18,9 @@ function toList(value) {
 const env = {
   nodeEnv: process.env.NODE_ENV || 'development',
   port: toInt(process.env.PORT, 5000),
+  // Jumlah proxy tepercaya di depan API (production). 1 = satu proxy (Railway/Caddy);
+  // 2 = Vercel rewrite lalu Caddy di VPS. Salah angka membuat rate limit per IP berlaku bersama.
+  trustProxy: toInt(process.env.TRUST_PROXY, 1),
   corsOrigins: toList(process.env.CORS_ORIGIN || 'http://localhost:5173'),
   db: {
     host: process.env.DB_HOST || '127.0.0.1',
