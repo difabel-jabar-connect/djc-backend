@@ -679,6 +679,7 @@ test('alur rekening bank: tambah 202 mengirim OTP, verifikasi salah 400, verifik
   assert.equal(created.body.data.pending.masked, '****7890');
   assert.equal(created.body.data.pending.usable_now, false);
   assert.ok(created.body.data.otp_expires_at);
+  assert.match(created.body.data.otp_sent_to, /^.{1,2}\*\*\*@/);
 
   // Kode OTP dan nomor rekening penuh tidak pernah muncul di respons.
   const rawCreated = JSON.stringify(created.body);

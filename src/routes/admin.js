@@ -177,6 +177,10 @@ function sendPage(res, { items, total }, { page, limit }, toItem) {
 
 const suspendSchema = z.object({ reason: note(10, 'Alasan penangguhan') });
 const activateSchema = z.object({ reason: note(1, 'Catatan').optional() });
+const updateEmailSchema = z.object({
+  email: createProviderSchema.shape.email,
+  reason: note(1, 'Catatan').optional(),
+});
 const refundBookingSchema = z.object({
   reason: z
     .string('Alasan wajib diisi.')
@@ -599,6 +603,40 @@ function createAdminRouter({
       cancelled_bookings: cancelledBookings,
     });
   }
+
+  // PUT /admin/users/:id/email — perbaiki email akun pelanggan/penyedia yang salah ketik.
+  router.put('/users/:id/email', async (req, res) => {
+    const body = validate(updateEmailSchema, req.body ?? {});
+    const user = await load(admin.findUser, req.params.id, 'Pengguna');
+    if (user.role === 'admin') {
+      throw new ApiError(403, 'FORBIDDEN', 'Email akun admin tidak bisa diubah dari sini.');
+    }
+    if (user.email === body.email) {
+      throw new ApiError(409, 'CONFLICT', 'Email baru sama dengan email saat ini.');
+    }
+    try {
+      await admin.updateUserEmail({
+        adminId: req.auth.userId,
+        user,
+        email: body.email,
+        reason: body.reason || null,
+      });
+    } catch (error) {
+      if (error.code === 'ER_DUP_ENTRY') {
+        throw new ApiError(409, 'CONFLICT', 'Email ini sudah dipakai akun lain.');
+      }
+      throw error;
+    }
+    return sendSuccess(res, {
+      user: {
+        id: user.id,
+        role: user.role,
+        name: user.full_name,
+        email: body.email,
+        status: user.status,
+      },
+    });
+  });
 
   // PUT /admin/users/:id/suspend dan /activate
   router.put('/users/:id/suspend', (req, res) =>

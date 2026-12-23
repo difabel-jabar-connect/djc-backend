@@ -419,12 +419,34 @@ async function setUserStatus({ adminId, user, status, reason, now, settleBooking
   });
 }
 
+/**
+ * Admin memperbaiki email akun (salah ketik). Email baru belum terverifikasi; aksi dicatat
+ * di audit log beserta email lama. Email ganda → error ER_DUP_ENTRY dari MySQL.
+ */
+async function updateUserEmail({ adminId, user, email, reason }) {
+  return inTransaction(async (connection) => {
+    await connection.query('UPDATE users SET email = ?, email_verified_at = NULL WHERE id = ?', [
+      email,
+      user.id,
+    ]);
+    const note = [`Email lama: ${user.email}`, reason].filter(Boolean).join(' · ');
+    await logAdminAction(connection, {
+      adminId,
+      action: 'update_user_email',
+      targetType: 'user',
+      targetId: user.id,
+      note,
+    });
+  });
+}
+
 /** Mencatat aksi admin di dalam transaksi pemanggil. */
 function recordAction(connection, { adminId, action, targetType, targetId, note = null }) {
   return logAdminAction(connection, { adminId, action, targetType, targetId, note });
 }
 
 module.exports = {
+  updateUserEmail,
   logNikView,
   recordAction,
   dashboard,
