@@ -56,18 +56,47 @@ function toService(row) {
 /** `%` dan `_` dari input pengguna dicari sebagai huruf biasa, bukan wildcard LIKE. */
 const likePattern = (text) => `%${text.replace(/[\\%_]/g, (char) => `\\${char}`)}%`;
 
+/** Kata pengisi yang tidak menyaring apa pun ("harga 50rb", "rp 100.000", "di Bandung"). */
+const FILLER_WORDS = new Set(['rp', 'harga', 'di', 'sampai', 'maks', 'max', 'budget']);
+
+/**
+ * Nominal dari kata kunci: "50000", "50.000", "rp50.000", "50rb", "50ribu", "50k", "1,5jt",
+ * "2juta" → angka rupiah; selain itu null.
+ */
+function parsePriceWord(word) {
+  const match = /^(?:rp\.?)?(\d+(?:[.,]\d+)*)(rb|ribu|k|jt|juta)?$/i.exec(word);
+  if (!match) return null;
+  const [, digits, unit] = match;
+  const multiplier = !unit ? 1 : /^(rb|ribu|k)$/i.test(unit) ? 1000 : 1000000;
+  // Dengan satuan, koma/titik tunggal = desimal (1,5jt); tanpa satuan = pemisah ribuan.
+  const value = unit
+    ? Number(digits.replace(',', '.')) * multiplier
+    : Number(digits.replace(/[.,]/g, ''));
+  return Number.isFinite(value) && value >= 1000 ? Math.round(value) : null;
+}
+
 function buildFilters(filters) {
   const where = [VISIBLE];
   const params = [];
 
   if (filters.q) {
-    // Setiap kata harus cocok dengan judul, deskripsi, nama provider, atau nama kategori.
+    // Pencarian universal: setiap kata harus cocok dengan judul, deskripsi, nama penyedia,
+    // kategori, kota, atau kecamatan. Kata berupa nominal ("50rb", "100.000") juga
+    // mencocokkan layanan dengan harga sampai nominal itu.
     for (const word of filters.q.split(/\s+/).filter(Boolean)) {
-      where.push(
-        '(sv.title LIKE ? OR sv.description LIKE ? OR p.display_name LIKE ? OR c.name LIKE ?)',
-      );
+      if (FILLER_WORDS.has(word.toLowerCase())) continue;
+      const text =
+        '(sv.title LIKE ? OR sv.description LIKE ? OR p.display_name LIKE ? OR c.name LIKE ?' +
+        ' OR p.city LIKE ? OR p.district LIKE ?)';
       const pattern = likePattern(word);
-      params.push(pattern, pattern, pattern, pattern);
+      const price = parsePriceWord(word);
+      if (price === null) {
+        where.push(text);
+        params.push(pattern, pattern, pattern, pattern, pattern, pattern);
+      } else {
+        where.push(`(${text} OR sv.price_amount <= ?)`);
+        params.push(pattern, pattern, pattern, pattern, pattern, pattern, price);
+      }
     }
   }
   if (filters.categoryId) {
@@ -249,6 +278,7 @@ async function setActiveOwn(providerId, isActive, ids) {
 }
 
 module.exports = {
+  parsePriceWord,
   search,
   findPublicById,
   listOwn,
