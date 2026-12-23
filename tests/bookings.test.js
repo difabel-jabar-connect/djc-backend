@@ -392,16 +392,24 @@ function setup() {
   const payments = fakePayments();
   const ledger = fakeLedger();
   const gateway = fakeGateway();
+  const emitted = [];
+  const chatHub = {
+    attach() {},
+    toBooking() {},
+    toUser: (userId, event, payload) => emitted.push({ userId, event, payload }),
+  };
   const app = createApp({
     bookings,
     payments,
     ledger,
     gateway,
+    chatHub,
     users: fakeUsers(),
     now: () => currentNow,
   });
   return {
     app,
+    emitted,
     bookings,
     payments,
     ledger,
@@ -859,6 +867,22 @@ test('start hanya pada atau setelah tanggal jadwal (WIB)', async () => {
   const res = await act(app, providerUser, booking.id, 'start');
   assert.equal(res.status, 400);
   assert.match(res.body.error.message, /tanggal jadwal/);
+});
+
+test('aksi status mengirim booking_updated real-time ke pelanggan dan penyedia', async () => {
+  const { app, bookings, emitted } = setup();
+  const booking = await createBooking(app);
+  markPaid(bookings, booking.id);
+
+  const res = await act(app, providerUser, booking.id, 'start');
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  const sent = emitted.filter((e) => e.event === 'booking_updated');
+  assert.deepEqual(sent.map((e) => e.userId).sort(), [customer.id, providerUser.id].sort());
+  assert.deepEqual(sent[0].payload, {
+    booking_id: booking.id,
+    code: booking.code,
+    status: 'in_progress',
+  });
 });
 
 test('finish/confirm: urutan dan peran yang salah ditolak', async () => {

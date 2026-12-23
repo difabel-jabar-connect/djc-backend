@@ -2,6 +2,7 @@ const express = require('express');
 const { z } = require('zod');
 const { ApiError, sendSuccess } = require('../utils/response');
 const { validate } = require('../utils/validate');
+const { notifyBookingById } = require('../realtime/bookingEvents');
 
 const EVENT_TYPES = [
   'invoice.paid',
@@ -26,6 +27,8 @@ function createPaymentsWebhookRouter({
   gateway,
   payments,
   payouts = null,
+  bookings = null,
+  chatHub = null,
   now = () => new Date(),
   logger = console,
 }) {
@@ -75,6 +78,8 @@ function createPaymentsWebhookRouter({
           logger.error(`[webhook] gagal refund pembayaran terlambat: ${error.message}`);
         }
       }
+      // Pesanan dibayar/kedaluwarsa: kabari pelanggan & penyedia lewat socket.
+      if (outcome.bookingId) await notifyBookingById(chatHub, bookings, outcome.bookingId);
       return sendSuccess(res, {
         received: true,
         duplicate: false,

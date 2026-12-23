@@ -4,6 +4,7 @@ const env = require('../config/env');
 const { requireAuth, requireRole, requireActiveUser } = require('../middlewares/auth');
 const { ApiError, sendSuccess } = require('../utils/response');
 const { validate } = require('../utils/validate');
+const { emitBookingUpdated } = require('../realtime/bookingEvents');
 
 const STATUSES = [
   'pending_payment',
@@ -349,6 +350,7 @@ function createBookingsRouter({
   payments,
   ledger,
   gateway,
+  chatHub = null,
   now = () => new Date(),
   config = env,
 }) {
@@ -621,6 +623,7 @@ function createBookingsRouter({
         decide,
         at,
       });
+      emitBookingUpdated(chatHub, updated);
       return sendSuccess(res, toBooking(updated, viewer, { now: at }));
     };
     router.put(`/:id/${name}`, handler);
