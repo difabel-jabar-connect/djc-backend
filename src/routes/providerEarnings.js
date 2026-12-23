@@ -108,6 +108,8 @@ function createProviderEarningsRouter({
 
     return sendSuccess(res, {
       held: Number(summary.held),
+      held_days: env.payments.holdDays,
+      next_release_at: summary.next_release_at ? summary.next_release_at.toISOString() : null,
       available: Number(summary.available),
       processing: Number(summary.processing),
       paid_out: Number(summary.paid_out),

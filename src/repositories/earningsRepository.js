@@ -3,6 +3,7 @@ const db = require('../config/db');
 /**
  * Menghitung ringkasan pendapatan penyedia jasa (docs/payment-flow.md §6):
  * - held: earning + commission yang masih dalam masa tahan (available_at > now)
+ * - next_release_at: kapan dana tertahan paling awal lepas ke Siap dicairkan (null bila tidak ada)
  * - available: semua entri ledger yang sudah jatuh tempo (available_at <= now), boleh negatif
  * - processing: nominal payout berstatus requested/processing
  * - paid_out: nominal payout berstatus succeeded
@@ -12,10 +13,11 @@ async function summary(providerId, now) {
   const [[ledgerRow]] = await pool.query(
     `SELECT
        COALESCE(SUM(CASE WHEN type IN ('earning', 'commission') AND available_at > ? THEN amount ELSE 0 END), 0) AS held,
-       COALESCE(SUM(CASE WHEN available_at <= ? THEN amount ELSE 0 END), 0) AS available
+       COALESCE(SUM(CASE WHEN available_at <= ? THEN amount ELSE 0 END), 0) AS available,
+       MIN(CASE WHEN type = 'earning' AND available_at > ? THEN available_at END) AS next_release_at
      FROM ledger_entries
      WHERE provider_id = ?`,
-    [now, now, providerId],
+    [now, now, now, providerId],
   );
   const [[payoutRow]] = await pool.query(
     `SELECT
@@ -29,6 +31,7 @@ async function summary(providerId, now) {
   return {
     held: Number(ledgerRow?.held ?? 0),
     available: Number(ledgerRow?.available ?? 0),
+    next_release_at: ledgerRow?.next_release_at ? new Date(ledgerRow.next_release_at) : null,
     processing: Number(payoutRow?.processing ?? 0),
     paid_out: Number(payoutRow?.paid_out ?? 0),
   };
