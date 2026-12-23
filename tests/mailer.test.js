@@ -3,7 +3,7 @@ process.env.NODE_ENV = 'test';
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { createMailer } = require('../src/services/mailer');
+const { createMailer, senderAddress } = require('../src/services/mailer');
 
 const link = 'http://localhost:5173/reset-kata-sandi?token=abc.def.ghi';
 
@@ -33,6 +33,29 @@ test('dengan SMTP, email reset dikirim berisi tautan di teks dan HTML', async ()
   assert.ok(message.text.includes('30 menit'));
   assert.ok(message.html.includes(link));
   assert.match(message.html, /<html lang="id">/);
+});
+
+test('email transaksional: nama pengirim, header Auto-Submitted, dan id unik per email', async () => {
+  const transport = fakeTransport();
+  const mailer = createMailer({ transport, enabled: true });
+  await mailer.sendPasswordReset({ to: 'budi@djc.test', name: 'Budi', link });
+  await mailer.sendPasswordReset({ to: 'budi@djc.test', name: 'Budi', link });
+
+  const [first, second] = transport.sent;
+  assert.equal(first.headers['Auto-Submitted'], 'auto-generated');
+  assert.notEqual(first.headers['X-Entity-Ref-ID'], second.headers['X-Entity-Ref-ID']);
+});
+
+test('senderAddress menambahkan nama pengirim bila MAIL_FROM hanya alamat', () => {
+  assert.equal(
+    senderAddress('noreply@djc.id', 'Difabel Jabar Connect'),
+    '"Difabel Jabar Connect" <noreply@djc.id>',
+  );
+  assert.equal(
+    senderAddress('DJC <noreply@djc.id>', 'Difabel Jabar Connect'),
+    'DJC <noreply@djc.id>',
+  );
+  assert.equal(senderAddress('', 'Difabel Jabar Connect'), '');
 });
 
 test('nama di email HTML di-escape', async () => {

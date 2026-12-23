@@ -52,6 +52,10 @@ env.mail = {
   user: process.env.SMTP_USER || '',
   pass: process.env.SMTP_PASS || '',
   from: process.env.MAIL_FROM || process.env.SMTP_USER || '',
+  // Nama pengirim bila MAIL_FROM hanya berisi alamat (email tanpa nama lebih sering dianggap spam).
+  fromName: process.env.MAIL_FROM_NAME || 'Difabel Jabar Connect',
+  // Alamat balasan opsional (mis. email admin UPTD) agar balasan pengguna tidak ke kotak no-reply.
+  replyTo: process.env.MAIL_REPLY_TO || '',
 };
 env.mail.secure = env.mail.port === 465;
 env.mail.enabled = Boolean(env.mail.host && env.mail.user && env.mail.pass);

@@ -81,6 +81,30 @@ function bankOtpMessage({ name, code, bankName, masked }) {
   return { subject: 'Kode verifikasi rekening Difabel Jabar Connect', text, html };
 }
 
+/** "alamat@domain" → "Difabel Jabar Connect <alamat@domain>"; nilai yang sudah bernama dibiarkan. */
+function senderAddress(from = env.mail.from, name = env.mail.fromName) {
+  const value = String(from ?? '').trim();
+  if (!value || value.includes('<') || !name) return value;
+  return `"${name.replace(/"/g, '')}" <${value}>`;
+}
+
+/**
+ * Opsi bersama untuk email transaksional: nama pengirim, Reply-To opsional, dan header
+ * Auto-Submitted (RFC 3834) yang menandai email otomatis, bukan promosi/massal.
+ */
+function baseMessage(kind) {
+  return {
+    from: senderAddress(),
+    ...(env.mail.replyTo ? { replyTo: env.mail.replyTo } : {}),
+    headers: {
+      'Auto-Submitted': 'auto-generated',
+      'X-Auto-Response-Suppress': 'All',
+      // Id unik per email: Gmail tidak menumpuk email reset/OTP berbeda dalam satu utas.
+      'X-Entity-Ref-ID': `${kind}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`,
+    },
+  };
+}
+
 let defaultTransport;
 function getTransport() {
   defaultTransport ??= nodemailer.createTransport({
@@ -109,7 +133,7 @@ function createMailer({ transport, enabled = env.mail.enabled } = {}) {
 
     try {
       await (transport ?? getTransport()).sendMail({
-        from: env.mail.from,
+        ...baseMessage('reset'),
         to,
         ...passwordResetMessage({ name, link }),
       });
@@ -138,7 +162,7 @@ function createMailer({ transport, enabled = env.mail.enabled } = {}) {
 
     try {
       await (transport ?? getTransport()).sendMail({
-        from: env.mail.from,
+        ...baseMessage('otp'),
         to,
         ...bankOtpMessage({ name, code, bankName, masked }),
       });
@@ -155,4 +179,4 @@ function createMailer({ transport, enabled = env.mail.enabled } = {}) {
   return { sendPasswordReset, sendBankOtp };
 }
 
-module.exports = { createMailer, ...createMailer() };
+module.exports = { createMailer, senderAddress, ...createMailer() };
