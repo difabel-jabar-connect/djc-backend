@@ -95,7 +95,8 @@ function fakeBookings() {
       return service ? { ...service, provider_id: PROVIDER_ID } : null;
     },
     async listSlotsForDay(providerId, day) {
-      // Provider buka Senin–Sabtu 08:00–16:00, Minggu tutup.
+      // Provider buka Senin–Jumat 08:00–16:00, Sabtu 24 jam (00:00–23:59), Minggu tutup.
+      if (day === 6) return [{ start_time: '00:00', end_time: '23:59' }];
       return day === 0 ? [] : [{ start_time: '08:00', end_time: '16:00' }];
     },
     async findProviderProfileId(userId) {
@@ -540,6 +541,20 @@ test('B1 hari ini: jam yang sudah lewat (WIB) ditolak, jam berikutnya boleh', as
 
   await createBooking(app, { ...fixedBody, start_time: '10:00' });
   await createBooking(app, { ...fixedBody, scheduled_date: NEXT_MONDAY, start_time: '08:00' });
+});
+
+test('B1 jadwal 24 jam (00:00–23:59): jam mulai 23:00 diterima, 23:30 untuk 1 jam ditolak', async () => {
+  const { app } = setup();
+  const SATURDAY = '2026-11-07';
+  await createBooking(app, { ...fixedBody, scheduled_date: SATURDAY, start_time: '23:00' });
+  await createBooking(app, { ...fixedBody, scheduled_date: SATURDAY, start_time: '00:00' });
+
+  const late = await request(app)
+    .post('/api/v1/bookings')
+    .set('Authorization', bearer(customer))
+    .send({ ...fixedBody, scheduled_date: SATURDAY, start_time: '23:30' });
+  assert.equal(late.status, 400);
+  assert.equal(late.body.error.details[0].field, 'start_time');
 });
 
 test('B1 hanya customer aktif: provider 403, customer suspended 403, tanpa login 401', async () => {
