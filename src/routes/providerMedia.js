@@ -42,7 +42,7 @@ const idSchema = z.uuid();
  * PUT /provider/photo, GET/POST /provider/portfolio, DELETE /provider/portfolio/:id
  * (khusus provider, BE-04). Gambar diunggah ke Cloudinary lewat `cloudinary.uploadImage`.
  */
-function createProviderMediaRouter({ providers, users, cloudinary }) {
+function createProviderMediaRouter({ providers, services, users, cloudinary }) {
   const router = express.Router();
   router.use(requireAuth, requireRole('provider'), requireActiveUser({ users }));
 
@@ -72,6 +72,55 @@ function createProviderMediaRouter({ providers, users, cloudinary }) {
     await providers.updatePhoto(profile.id, { url: uploaded.url, alt: body.image_alt });
     if (profile.photo_url !== uploaded.url) await discardImage(cloudinary, profile.photo_url);
     return sendSuccess(res, { photo_url: uploaded.url, photo_alt: body.image_alt });
+  });
+
+  // Foto sampul (banner) profil publik.
+  router.put('/cover', uploadJson, async (req, res) => {
+    const body = validate(photoSchema, req.body);
+    const profile = await ownProfile(req);
+    const uploaded = await upload(body.image, `djc/providers/${profile.id}/cover`);
+    await providers.updateCover(profile.id, { url: uploaded.url, alt: body.image_alt });
+    if (profile.cover_url && profile.cover_url !== uploaded.url) {
+      await discardImage(cloudinary, profile.cover_url);
+    }
+    return sendSuccess(res, { cover_url: uploaded.url, cover_alt: body.image_alt });
+  });
+
+  router.delete('/cover', async (req, res) => {
+    const profile = await ownProfile(req);
+    await providers.updateCover(profile.id, { url: null, alt: null });
+    await discardImage(cloudinary, profile.cover_url);
+    return sendSuccess(res, { cover_url: null, cover_alt: null });
+  });
+
+  // Gambar layanan (#13): satu gambar per layanan, menggambarkan jasa/produk yang dijual.
+  async function ownService(profile, id) {
+    const service = idSchema.safeParse(id).success ? await services.findOwn(profile.id, id) : null;
+    if (!service) throw new ApiError(404, 'NOT_FOUND', 'Layanan tidak ditemukan.');
+    return service;
+  }
+
+  router.put('/services/:id/image', uploadJson, async (req, res) => {
+    const body = validate(photoSchema, req.body);
+    const profile = await ownProfile(req);
+    const service = await ownService(profile, req.params.id);
+    const uploaded = await upload(body.image, `djc/providers/${profile.id}/services`);
+    await services.setImageOwn(profile.id, service.id, {
+      url: uploaded.url,
+      alt: body.image_alt,
+    });
+    if (service.image_url && service.image_url !== uploaded.url) {
+      await discardImage(cloudinary, service.image_url);
+    }
+    return sendSuccess(res, await services.findOwn(profile.id, service.id));
+  });
+
+  router.delete('/services/:id/image', async (req, res) => {
+    const profile = await ownProfile(req);
+    const service = await ownService(profile, req.params.id);
+    await services.setImageOwn(profile.id, service.id, { url: null, alt: null });
+    await discardImage(cloudinary, service.image_url);
+    return sendSuccess(res, await services.findOwn(profile.id, service.id));
   });
 
   router.get('/portfolio', async (req, res) => {

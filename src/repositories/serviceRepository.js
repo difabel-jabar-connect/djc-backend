@@ -11,7 +11,8 @@ const FROM = `FROM services sv
   JOIN provider_profiles p ON p.id = sv.provider_id
   JOIN users u ON u.id = p.user_id`;
 
-const COLUMNS = `sv.id, sv.title, sv.description, sv.pricing_type, sv.price_amount, sv.min_hours,
+const COLUMNS = `sv.id, sv.title, sv.description, sv.image_url, sv.image_alt,
+  sv.pricing_type, sv.price_amount, sv.min_hours,
   sv.duration_estimate_min, sv.service_mode, sv.created_at,
   c.id AS category_id, c.name AS category_name, c.slug AS category_slug,
   p.id AS provider_id, p.display_name, p.photo_url, p.photo_alt, p.city, p.district,
@@ -31,6 +32,8 @@ function toService(row) {
     id: row.id,
     title: row.title,
     description: row.description,
+    image_url: row.image_url ?? null,
+    image_alt: row.image_alt ?? null,
     pricing_type: row.pricing_type,
     price_amount: Number(row.price_amount),
     min_hours: row.min_hours,
@@ -170,7 +173,8 @@ async function findPublicById(id) {
 // ---- Katalog milik provider sendiri (SP2-07, FR-PROV-06) ----
 // Provider melihat semua layanannya, termasuk yang nonaktif atau berkategori nonaktif.
 
-const OWN_COLUMNS = `sv.id, sv.title, sv.description, sv.pricing_type, sv.price_amount, sv.min_hours,
+const OWN_COLUMNS = `sv.id, sv.title, sv.description, sv.image_url, sv.image_alt,
+  sv.pricing_type, sv.price_amount, sv.min_hours,
   sv.duration_estimate_min, sv.service_mode, sv.is_active, sv.created_at, sv.updated_at,
   c.id AS category_id, c.name AS category_name, c.slug AS category_slug,
   c.is_active AS category_is_active`;
@@ -183,6 +187,8 @@ function toOwnService(row) {
     id: row.id,
     title: row.title,
     description: row.description,
+    image_url: row.image_url ?? null,
+    image_alt: row.image_alt ?? null,
     pricing_type: row.pricing_type,
     price_amount: Number(row.price_amount),
     min_hours: row.min_hours,
@@ -261,6 +267,19 @@ async function updateOwn(providerId, id, changes) {
  * Mengaktifkan/menonaktifkan sekaligus semua layanan milik provider ini, atau hanya `ids`
  * (milik provider ini) jika diisi. Mengembalikan jumlah layanan yang statusnya berubah.
  */
+/** Gambar layanan milik provider; `url = null` menghapusnya. True bila layanan ditemukan. */
+async function setImageOwn(providerId, id, { url, alt }) {
+  const [result] = await db
+    .getPool()
+    .query('UPDATE services SET image_url = ?, image_alt = ? WHERE id = ? AND provider_id = ?', [
+      url,
+      url ? alt : null,
+      id,
+      providerId,
+    ]);
+  return result.affectedRows > 0;
+}
+
 async function setActiveOwn(providerId, isActive, ids) {
   const params = [isActive, providerId, !isActive];
   let filter = '';
@@ -286,5 +305,6 @@ module.exports = {
   createOwn,
   updateOwn,
   setActiveOwn,
+  setImageOwn,
   SORTS,
 };

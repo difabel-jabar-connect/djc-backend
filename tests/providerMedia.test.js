@@ -41,6 +41,10 @@ function fakeProviders() {
       assert.equal(profileId, profile.id);
       Object.assign(profile, { photo_url: url, photo_alt: alt });
     },
+    async updateCover(profileId, { url, alt }) {
+      assert.equal(profileId, profile.id);
+      Object.assign(profile, { cover_url: url, cover_alt: url ? alt : null });
+    },
     async listPortfolio() {
       return portfolio;
     },
@@ -91,11 +95,34 @@ function fakeCloudinary({ configured = true, fail = false } = {}) {
   };
 }
 
+/** Layanan in-memory milik provider uji (untuk gambar layanan). */
+function fakeServices(providerId) {
+  const own = new Map();
+  const add = () => {
+    const row = { id: randomUUID(), title: 'Servis kipas', image_url: null, image_alt: null };
+    own.set(row.id, row);
+    return row;
+  };
+  return {
+    own,
+    add,
+    async findOwn(pid, id) {
+      return pid === providerId && own.has(id) ? { ...own.get(id) } : null;
+    },
+    async setImageOwn(pid, id, { url, alt }) {
+      if (pid !== providerId || !own.has(id)) return false;
+      Object.assign(own.get(id), { image_url: url, image_alt: url ? alt : null });
+      return true;
+    },
+  };
+}
+
 function setup(cloudinaryOptions) {
   const providers = fakeProviders();
+  const services = fakeServices(providers.profile.id);
   const cloudinary = fakeCloudinary(cloudinaryOptions);
-  const app = createApp({ providers, cloudinary, users: fakeUsers(provider, customer) });
-  return { app, providers, cloudinary };
+  const app = createApp({ providers, services, cloudinary, users: fakeUsers(provider, customer) });
+  return { app, providers, services, cloudinary };
 }
 
 test('PUT /provider/photo mengunggah foto lalu menyimpan URL HTTPS dan teks alternatif', async () => {
@@ -411,4 +438,56 @@ test('Cloudinary: gangguan jaringan sesaat dicoba ulang sekali, error respons ti
     rejecting.uploadImage({ dataUri: 'data:image/png;base64,AA==', folder: 'x' }),
   );
   assert.equal(rejectedCalls, 1);
+});
+
+test('foto sampul: PUT menyimpan URL + alt dan membuang sampul lama, DELETE menghapus', async () => {
+  const { app, providers, cloudinary } = setup();
+  const put = (alt) =>
+    request(app)
+      .put('/api/v1/provider/cover')
+      .set('Authorization', bearer(provider))
+      .send({ image: PNG, image_alt: alt });
+
+  assert.equal((await put('  ')).status, 400, 'alt wajib');
+  const first = await put('Bengkel jahit Deni dengan rak kain warna-warni');
+  assert.equal(first.status, 200, JSON.stringify(first.body));
+  assert.equal(providers.profile.cover_url, first.body.data.cover_url);
+  assert.equal(cloudinary.uploads.at(-1).folder, `djc/providers/${providers.profile.id}/cover`);
+
+  const second = await put('Sampul baru');
+  assert.deepEqual(cloudinary.destroyed, [first.body.data.cover_url]);
+
+  const removed = await request(app)
+    .delete('/api/v1/provider/cover')
+    .set('Authorization', bearer(provider));
+  assert.equal(removed.status, 200);
+  assert.equal(providers.profile.cover_url, null);
+  assert.deepEqual(cloudinary.destroyed, [first.body.data.cover_url, second.body.data.cover_url]);
+});
+
+test('gambar layanan: hanya layanan milik sendiri, alt wajib, hapus membuang file', async () => {
+  const { app, services, cloudinary } = setup();
+  const service = services.add();
+  const put = (id, body, user = provider) =>
+    request(app)
+      .put(`/api/v1/provider/services/${id}/image`)
+      .set('Authorization', bearer(user))
+      .send(body);
+
+  assert.equal((await put(service.id, { image: PNG })).status, 400);
+  assert.equal((await put(randomUUID(), { image: PNG, image_alt: 'x' })).status, 404);
+  assert.equal((await put('bukan-uuid', { image: PNG, image_alt: 'x' })).status, 404);
+  assert.equal((await put(service.id, { image: PNG, image_alt: 'x' }, customer)).status, 403);
+
+  const res = await put(service.id, { image: PNG, image_alt: 'Kipas angin dibongkar di meja' });
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  assert.match(res.body.data.image_url, /\/services\/\d+\.webp$/);
+  assert.equal(res.body.data.image_alt, 'Kipas angin dibongkar di meja');
+
+  const removed = await request(app)
+    .delete(`/api/v1/provider/services/${service.id}/image`)
+    .set('Authorization', bearer(provider));
+  assert.equal(removed.status, 200);
+  assert.equal(removed.body.data.image_url, null);
+  assert.deepEqual(cloudinary.destroyed, [res.body.data.image_url]);
 });
