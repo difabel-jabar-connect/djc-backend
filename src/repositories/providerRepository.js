@@ -49,7 +49,7 @@ async function findPublicById(id) {
     [id],
   );
   const [services] = await pool.query(
-    `SELECT sv.id, sv.title, c.name AS category_name, c.slug AS category_slug,
+    `SELECT sv.id, sv.title, sv.description, c.name AS category_name, c.slug AS category_slug,
             sv.pricing_type, sv.price_amount, sv.min_hours, sv.duration_estimate_min,
             sv.service_mode
      FROM services sv JOIN categories c ON c.id = sv.category_id
@@ -81,6 +81,7 @@ async function findPublicById(id) {
     services: services.map((service) => ({
       id: service.id,
       title: service.title,
+      description: service.description ?? null,
       category: { name: service.category_name, slug: service.category_slug },
       pricing_type: service.pricing_type,
       price_amount: Number(service.price_amount),
