@@ -33,8 +33,8 @@ function setup({ processInvoiceEvent, bookings = null, chatHub = undefined } = {
     payments,
     gateway,
     payouts: null,
+    bookings: bookings ?? null,
     now: () => NOW,
-    ...(bookings ? { bookings } : {}),
     ...(chatHub ? { chatHub } : {}),
   });
   return { app, calls };

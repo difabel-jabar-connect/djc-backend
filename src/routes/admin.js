@@ -155,6 +155,7 @@ const ADMIN_ACTIONS = [
   'update_category',
   'create_provider',
   'refund_booking',
+  'update_user_email',
 ];
 const listAuditSchema = z.object({
   action: blank(z.enum(ADMIN_ACTIONS, `Aksi tidak dikenal. Pilihan: ${ADMIN_ACTIONS.join(', ')}.`)),
