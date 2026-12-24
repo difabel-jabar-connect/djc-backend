@@ -80,7 +80,11 @@ function createHarness({
       const paidOut = myPayouts
         .filter((p) => p.status === 'succeeded')
         .reduce((sum, p) => sum + Number(p.amount), 0);
-      return { held, available, processing, paid_out: paidOut };
+      const releases = mine
+        .filter((e) => e.type === 'earning' && new Date(e.available_at).getTime() > atMs)
+        .map((e) => new Date(e.available_at).getTime());
+      const nextRelease = releases.length ? new Date(Math.min(...releases)) : null;
+      return { held, available, next_release_at: nextRelease, processing, paid_out: paidOut };
     },
     async listTransactions(providerId, { now: at, type, status, page = 1, limit = 20 }) {
       const atMs = at.getTime();
@@ -401,6 +405,8 @@ test('ringkasan pendapatan menghitung saldo, kelayakan cair, dan payout gagal 7 
 
   assert.equal(res.status, 200, JSON.stringify(res.body));
   assert.equal(res.body.data.held, 90000);
+  assert.equal(res.body.data.held_days, 3);
+  assert.equal(res.body.data.next_release_at, '2026-11-08T00:00:00.000Z');
   assert.equal(res.body.data.available, 135000);
   assert.equal(res.body.data.processing, 0);
   assert.equal(res.body.data.paid_out, 0);
@@ -673,6 +679,7 @@ test('alur rekening bank: tambah 202 mengirim OTP, verifikasi salah 400, verifik
   assert.equal(created.body.data.pending.masked, '****7890');
   assert.equal(created.body.data.pending.usable_now, false);
   assert.ok(created.body.data.otp_expires_at);
+  assert.match(created.body.data.otp_sent_to, /^.{1,2}\*\*\*@/);
 
   // Kode OTP dan nomor rekening penuh tidak pernah muncul di respons.
   const rawCreated = JSON.stringify(created.body);

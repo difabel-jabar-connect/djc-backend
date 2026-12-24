@@ -146,6 +146,19 @@ test(
     // Karakter wildcard LIKE dicari sebagai huruf biasa, bukan "semua".
     assert.equal((await search({ q: '%' })).body.data.length, 0);
 
+    // Pencarian universal: kota ikut dicari, dan nominal ("50rb") = harga sampai nominal itu.
+    const ids_ = (res) => res.body.data.map((item) => item.id).sort();
+    assert.deepEqual(
+      ids_(await search({ q: `${word} uji ${suffix}` })),
+      [ids.cheap, ids.pricey].sort(),
+      'kata kota cocok',
+    );
+    assert.deepEqual(ids_(await search({ q: `${word} 50rb` })), [ids.cheap], 'harga ≤ 50.000');
+    assert.deepEqual(
+      ids_(await search({ q: `harga ${word} Rp100.000` })),
+      [ids.cheap, ids.pricey].sort(),
+    );
+
     const detail = await request(app).get(`/api/v1/services/${ids.cheap}`);
     assert.equal(detail.status, 200);
     assert.deepEqual(detail.body.data.provider.availability, [

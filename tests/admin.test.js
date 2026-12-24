@@ -408,6 +408,14 @@ function fakeAdmin() {
       async recordAction(_conn, entry) {
         actions.push(entry);
       },
+      async updateUserEmail({ adminId, user, email, reason }) {
+        if ([...userRows.values()].some((row) => row.email === email && row.id !== user.id)) {
+          throw Object.assign(new Error('dup'), { code: 'ER_DUP_ENTRY' });
+        }
+        const previous = user.email;
+        userRows.get(user.id).email = email;
+        actions.push({ action: 'update_user_email', adminId, reason, previous });
+      },
       async setUserStatus({ adminId, user, status, reason, now, settleBooking }) {
         userRows.get(user.id).status = status;
         let affected = 0;
@@ -670,6 +678,28 @@ test('moderasi ulasan: sembunyikan wajib alasan, tampilkan lagi, status sama 409
     repo.actions.map((a) => a.action),
     ['hide_review', 'unhide_review'],
   );
+});
+
+test('ubah email akun: perbaiki email penyedia, tolak format salah, email ganda, dan akun admin', async () => {
+  const { app, repo } = setup();
+  const put = (user, body, as = admin) =>
+    request(app)
+      .put(`/api/v1/admin/users/${user.id}/email`)
+      .set('Authorization', bearer(as))
+      .send(body);
+
+  assert.equal((await put(provider, { email: 'bukan-email' })).status, 400);
+  assert.equal((await put(provider, { email: 'budi@djc.test' })).status, 409, 'email ganda');
+  assert.equal((await put(provider, { email: 'deni@djc.test' })).status, 409, 'email sama');
+  assert.equal((await put(otherAdmin, { email: 'admin.baru@djc.test' })).status, 403);
+  assert.equal((await put(provider, { email: 'x@djc.test' }, customer)).status, 403);
+
+  const res = await put(provider, { email: ' Deni.Benar@Gmail.com ', reason: 'Salah ketik' });
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  assert.equal(res.body.data.user.email, 'deni.benar@gmail.com');
+  const logged = repo.actions.find((a) => a.action === 'update_user_email');
+  assert.equal(logged.previous, 'deni@djc.test');
+  assert.equal(logged.reason, 'Salah ketik');
 });
 
 test('suspend: wajib alasan, tidak bisa diri sendiri atau admin lain, booking aktif ikut dibatalkan', async () => {

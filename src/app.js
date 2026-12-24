@@ -108,7 +108,8 @@ function createApp({
   // Endpoint upload gambar memakai parser JSON sendiri dengan batas lebih besar
   // (src/routes/imageUpload.js); endpoint lain tetap dibatasi 1 MB.
   const jsonBody = express.json({ limit: '1mb' });
-  const uploadPaths = /^\/api\/v1\/(provider\/(photo|portfolio)|me\/photo|payments\/webhook)\/?$/;
+  const uploadPaths =
+    /^\/api\/v1\/(provider\/(photo|cover|portfolio|services\/[^/]+\/image)|me\/photo|payments\/webhook)\/?$/;
   app.use((req, res, next) => (uploadPaths.test(req.path) ? next() : jsonBody(req, res, next)));
   app.use(cookieParser());
 

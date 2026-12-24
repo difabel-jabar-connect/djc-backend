@@ -4,6 +4,7 @@ const env = require('../config/env');
 const { requireAuth, requireRole, requireActiveUser } = require('../middlewares/auth');
 const { ApiError, sendSuccess } = require('../utils/response');
 const { validate } = require('../utils/validate');
+const { emitBookingUpdated } = require('../realtime/bookingEvents');
 
 const STATUSES = [
   'pending_payment',
@@ -51,6 +52,12 @@ function dateOnly(value) {
 
 const dayOfWeek = (date) => new Date(`${date}T00:00:00Z`).getUTCDay();
 const toMinutes = (time) => Number(time.slice(0, 2)) * 60 + Number(time.slice(3, 5));
+// Jadwal "buka 24 jam" disimpan 00:00–23:59 (kolom TIME tidak bisa 24:00): 23:59 = akhir hari,
+// sehingga pesanan 1 jam mulai 23:00 tetap muat.
+const endMinutes = (time) => {
+  const minutes = toMinutes(time);
+  return minutes >= 23 * 60 + 59 ? 24 * 60 : minutes;
+};
 const toNumber = (value) => (value === null || value === undefined ? null : Number(value));
 
 /** "Budi Santoso" → "Budi S." (customer belum dikenal provider sebelum pesanan dibayar). */
@@ -343,6 +350,7 @@ function createBookingsRouter({
   payments,
   ledger,
   gateway,
+  chatHub = null,
   now = () => new Date(),
   config = env,
 }) {
@@ -410,12 +418,12 @@ function createBookingsRouter({
     );
     const start = toMinutes(body.start_time);
     const slot = slots.find(
-      (s) => start >= toMinutes(s.start_time) && start < toMinutes(s.end_time),
+      (s) => start >= toMinutes(s.start_time) && start < endMinutes(s.end_time),
     );
     if (!slot) {
       throw fieldError('start_time', 'Jam yang dipilih berada di luar jam operasional penyedia.');
     }
-    if (start + quantity * 60 > toMinutes(slot.end_time)) {
+    if (start + quantity * 60 > endMinutes(slot.end_time)) {
       throw fieldError(
         'start_time',
         `Durasi pesanan melewati jam operasional penyedia (tutup pukul ${slot.end_time}).`,
@@ -615,6 +623,7 @@ function createBookingsRouter({
         decide,
         at,
       });
+      emitBookingUpdated(chatHub, updated);
       return sendSuccess(res, toBooking(updated, viewer, { now: at }));
     };
     router.put(`/:id/${name}`, handler);

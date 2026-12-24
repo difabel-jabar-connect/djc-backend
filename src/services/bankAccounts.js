@@ -16,6 +16,13 @@ function codeHash(accountId, code) {
   return hmacFor(OTP_PURPOSE, `${accountId}:${code}`);
 }
 
+/** "deni.setiawan@gmail.com" → "de***@gmail.com" (cukup untuk dikenali pemiliknya). */
+function maskEmail(email) {
+  const [local, domain] = String(email ?? '').split('@');
+  if (!local || !domain) return null;
+  return `${local.slice(0, Math.min(2, local.length))}***@${domain}`;
+}
+
 function formatAccount(row, currentNow) {
   if (!row) return null;
   const usableFrom = row.usable_from ?? null;
@@ -101,6 +108,8 @@ function createBankAccountService({
     return {
       pending: formatAccount(created, currentNow),
       otp_expires_at: otpExpiresAt,
+      // Penyedia perlu tahu ke mana OTP dikirim, agar salah email bisa segera dilaporkan.
+      otp_sent_to: maskEmail(user.email),
     };
   }
 
@@ -144,4 +153,7 @@ function createBankAccountService({
   return { codeHash, getAccounts, requestChange, verify, getDevOtp };
 }
 
-module.exports = { createBankAccountService };
+module.exports = {
+  maskEmail,
+  createBankAccountService,
+};

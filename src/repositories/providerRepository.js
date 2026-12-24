@@ -32,7 +32,8 @@ async function listSlots(providerId) {
 async function findPublicById(id) {
   const pool = db.getPool();
   const [rows] = await pool.query(
-    `SELECT p.id, p.display_name, p.photo_url, p.photo_alt, p.bio, p.communication_prefs,
+    `SELECT p.id, p.display_name, p.photo_url, p.photo_alt, p.cover_url, p.cover_alt,
+            p.bio, p.communication_prefs,
             p.city, p.district, p.public_lat, p.public_lng, p.service_radius_km,
             p.rating_avg, p.rating_count
      FROM provider_profiles p JOIN users u ON u.id = p.user_id
@@ -49,7 +50,8 @@ async function findPublicById(id) {
     [id],
   );
   const [services] = await pool.query(
-    `SELECT sv.id, sv.title, sv.description, c.name AS category_name, c.slug AS category_slug,
+    `SELECT sv.id, sv.title, sv.description, sv.image_url, sv.image_alt,
+            c.name AS category_name, c.slug AS category_slug,
             sv.pricing_type, sv.price_amount, sv.min_hours, sv.duration_estimate_min,
             sv.service_mode
      FROM services sv JOIN categories c ON c.id = sv.category_id
@@ -68,6 +70,8 @@ async function findPublicById(id) {
     display_name: row.display_name,
     photo_url: row.photo_url,
     photo_alt: row.photo_alt,
+    cover_url: row.cover_url ?? null,
+    cover_alt: row.cover_alt ?? null,
     bio: row.bio,
     communication_prefs: parsePrefs(row.communication_prefs),
     city: row.city,
@@ -82,6 +86,8 @@ async function findPublicById(id) {
       id: service.id,
       title: service.title,
       description: service.description ?? null,
+      image_url: service.image_url ?? null,
+      image_alt: service.image_alt ?? null,
       category: { name: service.category_name, slug: service.category_slug },
       pricing_type: service.pricing_type,
       price_amount: Number(service.price_amount),
@@ -97,8 +103,8 @@ async function findPublicById(id) {
 /** Profil lengkap milik provider sendiri, termasuk data privat (alamat, koordinat asli). */
 async function findOwnByUserId(userId) {
   const [rows] = await db.getPool().query(
-    `SELECT p.id, p.display_name, p.photo_url, p.photo_alt, p.bio, p.communication_prefs,
-            p.disability_type, p.alumni_reg_no, p.address_detail, p.city, p.district,
+    `SELECT p.id, p.display_name, p.photo_url, p.photo_alt, p.cover_url, p.cover_alt,
+            p.bio, p.communication_prefs, p.disability_type, p.alumni_reg_no, p.address_detail, p.city, p.district,
             p.lat, p.lng, p.public_lat, p.public_lng, p.service_radius_km,
             p.verification_status, p.rating_avg, p.rating_count,
             p.nik_encrypted, p.nik_hash IS NOT NULL AS has_nik, p.nik_submitted_at, u.phone,
@@ -244,6 +250,17 @@ async function updatePhoto(profileId, { url, alt }) {
     ]);
 }
 
+/** Foto sampul (banner) profil; `url = null` menghapusnya. */
+async function updateCover(profileId, { url, alt }) {
+  await db
+    .getPool()
+    .query('UPDATE provider_profiles SET cover_url = ?, cover_alt = ? WHERE id = ?', [
+      url,
+      url ? alt : null,
+      profileId,
+    ]);
+}
+
 /** Menyimpan NIK terenkripsi + HMAC hash. Mengembalikan waktu pengisiannya. */
 async function updateNik(profileId, { encrypted, hash }) {
   const pool = db.getPool();
@@ -309,6 +326,7 @@ module.exports = {
   listAvailability,
   replaceAvailability,
   updatePhoto,
+  updateCover,
   updateNik,
   listPortfolio,
   createPortfolioItem,

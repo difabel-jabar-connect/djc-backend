@@ -10,7 +10,7 @@ const { sign, verify } = require('../src/payments/signature');
 const SECRET = 'rahasia-webhook-uji';
 const NOW = new Date('2026-12-10T04:00:00.000Z');
 
-function setup({ processInvoiceEvent } = {}) {
+function setup({ processInvoiceEvent, bookings = null, chatHub = undefined } = {}) {
   const calls = { processInvoiceEvent: [], markLateRefunded: [], refund: [] };
   const payments = {
     async processInvoiceEvent(args) {
@@ -29,7 +29,14 @@ function setup({ processInvoiceEvent } = {}) {
       return { refundId: 'rf_1' };
     },
   };
-  const app = createApp({ payments, gateway, payouts: null, now: () => NOW });
+  const app = createApp({
+    payments,
+    gateway,
+    payouts: null,
+    bookings: bookings ?? null,
+    now: () => NOW,
+    ...(chatHub ? { chatHub } : {}),
+  });
   return { app, calls };
 }
 
@@ -156,4 +163,42 @@ test('webhook: transfer.succeeded tanpa payouts mengembalikan result ignored', a
   const res = await sendWebhook(app, body);
   assert.equal(res.status, 200);
   assert.deepEqual(res.body.data, { received: true, duplicate: false, result: 'ignored' });
+});
+
+test('webhook: invoice.paid mengabari pelanggan & penyedia lewat booking_updated', async () => {
+  const emitted = [];
+  const { app } = setup({
+    processInvoiceEvent: async () => ({ duplicate: false, result: 'paid', bookingId: 'bk-1' }),
+    bookings: {
+      async findById(id) {
+        return {
+          id,
+          code: 'DJC-ABC',
+          status: 'paid',
+          customer_id: 'cust-1',
+          provider_user_id: 'prov-user-1',
+        };
+      },
+    },
+    chatHub: {
+      attach() {},
+      toBooking() {},
+      toUser: (userId, event, payload) => emitted.push({ userId, event, payload }),
+    },
+  });
+  const body = JSON.stringify({
+    event_id: 'evt_rt_1',
+    type: 'invoice.paid',
+    invoice_id: 'inv_rt_1',
+    amount: 150000,
+  });
+  const res = await sendWebhook(app, body);
+  assert.equal(res.status, 200);
+  assert.deepEqual(
+    emitted.map((e) => [e.userId, e.event, e.payload.status]),
+    [
+      ['cust-1', 'booking_updated', 'paid'],
+      ['prov-user-1', 'booking_updated', 'paid'],
+    ],
+  );
 });
