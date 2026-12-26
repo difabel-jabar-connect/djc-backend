@@ -5,6 +5,7 @@ const env = require('../config/env');
 const { requireAuth, requireRole, requireActiveUser } = require('../middlewares/auth');
 const { ApiError, sendSuccess } = require('../utils/response');
 const { validate } = require('../utils/validate');
+const { normalizeJabarCity } = require('../utils/location');
 const { decryptNik } = require('../utils/nik');
 const { createDisputeRefund } = require('../services/disputeRefund');
 
@@ -55,7 +56,12 @@ const createProviderSchema = z.object({
     .string('Kota wajib diisi.')
     .trim()
     .min(2, 'Kota minimal 2 karakter.')
-    .max(50, 'Kota maksimal 50 karakter.'),
+    .max(50, 'Kota maksimal 50 karakter.')
+    .refine(
+      (value) => value.length < 2 || normalizeJabarCity(value) !== null,
+      'Pilih Kota/Kabupaten yang valid di wilayah Jawa Barat.',
+    )
+    .transform((value) => normalizeJabarCity(value) ?? value),
 });
 
 const verifySchema = z

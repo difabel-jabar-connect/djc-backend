@@ -60,7 +60,7 @@ async function findPublicById(id) {
     [id],
   );
   const [portfolio] = await pool.query(
-    `SELECT id, title, item_type, image_url, image_alt FROM portfolio_items
+    `SELECT id, title, description, item_type, image_url, image_alt FROM portfolio_items
      WHERE provider_id = ? ORDER BY sort_order, created_at`,
     [id],
   );

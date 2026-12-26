@@ -3,6 +3,7 @@ const { z } = require('zod');
 const { requireAuth, requireRole, requireActiveUser } = require('../middlewares/auth');
 const { ApiError, sendSuccess } = require('../utils/response');
 const { validate } = require('../utils/validate');
+const { isInJabar, normalizeJabarCity } = require('../utils/location');
 const { encryptNik, hashNik, maskNik } = require('../utils/nik');
 const { shortName } = require('./bookings');
 
@@ -55,7 +56,12 @@ const profileSchema = z
       .string('Kota harus berupa teks.')
       .trim()
       .min(2, 'Kota minimal 2 karakter.')
-      .max(50, 'Kota maksimal 50 karakter.'),
+      .max(50, 'Kota maksimal 50 karakter.')
+      .refine(
+        (value) => value.length < 2 || normalizeJabarCity(value) !== null,
+        'Pilih Kota/Kabupaten yang valid di wilayah Jawa Barat.',
+      )
+      .transform((value) => normalizeJabarCity(value) ?? value),
     district: nullableText(50, 'Kecamatan'),
     lat: z.number('Latitude harus berupa angka.').min(-90).max(90).nullable(),
     lng: z.number('Longitude harus berupa angka.').min(-180).max(180).nullable(),
@@ -84,6 +90,12 @@ const profileSchema = z
         code: 'custom',
         path: ['lat'],
         message: 'lat dan lng wajib dikirim bersamaan.',
+      });
+    } else if (data.lat !== undefined && data.lat !== null && !isInJabar(data.lat, data.lng)) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['lat'],
+        message: 'Titik lokasi harus berada di wilayah Jawa Barat.',
       });
     }
   });
@@ -241,6 +253,20 @@ function createProviderSelfRouter({ providers, reviews, users }) {
         {
           field: body.address_detail === null ? 'address_detail' : 'lat',
           message: 'Alamat dan koordinat wajib ada untuk penyedia jasa yang sudah terverifikasi.',
+        },
+      ]);
+    }
+
+    // Alamat lengkap tidak boleh diisi asal atau dibiarkan tanpa titik peta yang terverifikasi.
+    const nextLat = body.lat !== undefined ? body.lat : current.lat;
+    const nextLng = body.lng !== undefined ? body.lng : current.lng;
+    const nextAddress =
+      body.address_detail !== undefined ? body.address_detail : current.address_detail;
+    if (nextAddress && (nextLat === null || nextLng === null)) {
+      throw new ApiError(400, 'VALIDATION_ERROR', 'Data yang dikirim belum valid.', [
+        {
+          field: 'lat',
+          message: 'Pilih titik lokasi di peta agar alamat dapat diverifikasi dengan akurat.',
         },
       ]);
     }
