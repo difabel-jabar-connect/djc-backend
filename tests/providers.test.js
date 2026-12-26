@@ -8,7 +8,7 @@ const assert = require('node:assert/strict');
 const { randomUUID } = require('node:crypto');
 const request = require('supertest');
 const createApp = require('../src/app');
-const { fuzzCoordinate } = require('../src/utils/location');
+const { fuzzCoordinate, isInJabar, normalizeJabarCity } = require('../src/utils/location');
 const { signToken } = require('../src/utils/token');
 const { encryptNik, decryptNik, hashNik, maskNik } = require('../src/utils/nik');
 
@@ -542,5 +542,47 @@ describe('POST /provider/verification/resubmit', () => {
     const { app } = setup({ verification: 'rejected' });
     const res = await request(app).post(url).set('Authorization', bearer(customerUser));
     assert.equal(res.status, 403);
+  });
+});
+
+describe('validasi area layanan dan alamat akurat Jawa Barat', () => {
+  it('normalizeJabarCity & isInJabar menerima wilayah Jawa Barat dan menolak asal-asalan', () => {
+    assert.equal(normalizeJabarCity('Bandung'), 'Kota Bandung');
+    assert.equal(normalizeJabarCity('Kab. Bogor'), 'Kabupaten Bogor');
+    assert.equal(normalizeJabarCity('Kota Cimahi'), 'Kota Cimahi');
+    assert.equal(normalizeJabarCity('Mars'), null);
+    assert.equal(normalizeJabarCity('Surabaya'), null);
+    assert.equal(isInJabar(-6.9175, 107.6191), true);
+    assert.equal(isInJabar(0, 0), false);
+    assert.equal(isInJabar(-7.2575, 112.7521), false);
+  });
+
+  it('PUT /provider/profile menolak kota asal-asalan, koordinat di luar Jabar, dan alamat tanpa titik peta', async () => {
+    const { app, providers } = setup();
+    const put = (body) =>
+      request(app)
+        .put('/api/v1/provider/profile')
+        .set('Authorization', bearer(providerUser))
+        .send(body);
+
+    const badCity = await put({ city: 'Planet Mars' });
+    assert.equal(badCity.status, 400);
+
+    const outsideJabar = await put({ lat: -7.2575, lng: 112.7521 });
+    assert.equal(outsideJabar.status, 400);
+
+    providers.profile.lat = null;
+    providers.profile.lng = null;
+    const noPoint = await put({ address_detail: 'Jl. Asal Ketik No. 99' });
+    assert.equal(noPoint.status, 400);
+
+    const valid = await put({
+      city: 'Kab. Bandung',
+      address_detail: 'Jl. Raya Soreang No. 10',
+      lat: -7.0225,
+      lng: 107.5197,
+    });
+    assert.equal(valid.status, 200);
+    assert.equal(valid.body.data.city, 'Kabupaten Bandung');
   });
 });
